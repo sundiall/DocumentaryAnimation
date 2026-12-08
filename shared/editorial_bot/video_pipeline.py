@@ -1,0 +1,485 @@
+import asyncio
+import datetime
+import json
+import logging
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any, Awaitable, Callable, Dict, List, Optional
+
+from .comfyui_client import ComfyUIClient
+from .config import PROJECTS_DIR, ROOT_DIR, SHARED_SCRIPTS_DIR, TOOLS_DIR
+from .geo_reference import generate_geopolitical_reference_map, geocode_place
+
+logger = logging.getLogger("video_pipeline")
+
+class VideoPipelineRunner:
+    def __init__(self, comfy_client: Optional[ComfyUIClient] = None):
+        self.comfy_client = comfy_client or ComfyUIClient()
+        self.last_render_error: str = ""
+        self.last_minimax_error: str = ""
+
+    async def generate_voiceover(self, slug: str) -> bool:
+        """
+        Runs shared/scripts/generate_voiceover.py for the given project.
+        """
+        script_path = SHARED_SCRIPTS_DIR / "generate_voiceover.py"
+        project_dir = PROJECTS_DIR / slug
+        if not script_path.exists() or not project_dir.exists():
+            logger.error("generate_voiceover script or project dir missing")
+            return False
+
+        proc = await asyncio.create_subprocess_exec(
+            "python", str(script_path), slug,
+            cwd=str(ROOT_DIR),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE
+        )
+        stdout, stderr = await proc.communicate()
+        if proc.returncode == 0:
+            logger.info(f"Voiceover generated for {slug}")
+            return True
+        else:
+            logger.error(f"Voiceover generation failed: {stderr.decode('utf-8', errors='ignore')}")
+            return False
+
+    async def build_full_narration_mp3(self, slug: str) -> Optional[Path]:
+        """Concatenates beat-XX.mp3 files in order into audio/full_narration.mp3 using ffmpeg."""
+        project_dir = PROJECTS_DIR / slug
+        audio_dir = project_dir / "audio"
+        beats_file = project_dir / "beats.json"
+        if not audio_dir.exists():
+            return None
+
+        beat_mp3s: List[Path] = []
+        if beats_file.exists():
+            try:
+                beats = json.loads(beats_file.read_text(encoding="utf-8")).get("beats", [])
+                for b in beats:
+                    bid = b.get("id")
+                    if bid and (audio_dir / f"{bid}.mp3").exists():
+                        beat_mp3s.append(audio_dir / f"{bid}.mp3")
+            except Exception:
+                beat_mp3s = []
+        if not beat_mp3s:
+            beat_mp3s = sorted(p for p in audio_dir.glob("beat-*.mp3") if p.is_file())
+        if not beat_mp3s:
+            return None
+
+        out_mp3 = audio_dir / "full_narration.mp3"
+        concat_list = audio_dir / "_concat_list.txt"
+        try:
+            lines = [f"file '{p.resolve().as_posix()}'" for p in beat_mp3s]
+            concat_list.write_text("\n".join(lines), encoding="utf-8")
+            proc = await asyncio.create_subprocess_exec(
+                "ffmpeg", "-y", "-f", "concat", "-safe", "0", "-i", str(concat_list), "-c", "copy", str(out_mp3),
+                cwd=str(ROOT_DIR),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            await proc.communicate()
+            if proc.returncode == 0 and out_mp3.exists() and out_mp3.stat().st_size > 0:
+                return out_mp3
+        except Exception as e:
+            logger.warning(f"Failed to concatenate full narration MP3 for {slug}: {e}")
+        finally:
+            try:
+                concat_list.unlink(missing_ok=True)
+            except Exception:
+                pass
+        return None
+
+    @staticmethod
+    def _strip_text_and_numbers(text: str) -> str:
+        """
+        Removes quoted text, standalone numbers, digits, percentages, and chart/graph cues
+        so FLUX and MiniMax never render numbers or text (which belong in Remotion code).
+        """
+        import re
+        cleaned = re.sub(r'["“”\'][^"“”\']*["“”\']', '', text)
+        cleaned = re.sub(r'\b\d+(?:[.,]\d+)?%?\b', '', cleaned)
+        return re.sub(r'\s+', ' ', cleaned).strip()
+
+    def build_clean_asset_prompt(self, beat_data: Dict[str, Any], style_block: str, scene_override: Optional[str] = None) -> str:
+        """
+        Builds a Sundiall-style FLUX prompt synthesizing Constructivism,
+        Precisionism, and Bauhaus in natural language descriptive prose.
+        Produces full-bleed 9:16 vertical textless/numberless/chart-free graphic assets.
+        """
+        raw_scene = scene_override if scene_override is not None else beat_data.get("scene_description", "")
+        scene = self._strip_text_and_numbers(raw_scene)
+
+        if "full-bleed 9:16" in scene.lower():
+            return scene
+
+        bg_color = beat_data.get("bg_color", "#1A1A1A")
+        return (
+            f"A full-bleed 9:16 vertical tactile editorial paper illustration in Constructivist, Precisionist, and figurative, didactic Bauhaus style with recognizable real-world elements depicting {scene}. "
+            f"Crisp geometric paper cutouts, clean recognizable mechanical silhouettes, Constructivist diagonal axes, "
+            f"and didactic Bauhaus modular alignment with directional force vectors. "
+            f"Set against a solid flat {bg_color} paper background, illuminated by soft directional studio lighting "
+            f"casting realistic physical paper drop shadows. Minimal high-contrast editorial composition, "
+            f"completely textless, numberless, and chart-free, no words, no letters, no digits, no numbers, no data charts, no typography, no labels, no watermarks."
+        )
+
+    def _get_history_dir(self, slug: str, beat_id: str) -> Path:
+        hist_dir = PROJECTS_DIR / slug / "keyframes" / "history" / beat_id
+        hist_dir.mkdir(parents=True, exist_ok=True)
+        return hist_dir
+
+    def _load_versions(self, slug: str, beat_id: str) -> Dict[str, Any]:
+        hist_dir = self._get_history_dir(slug, beat_id)
+        v_file = hist_dir / "versions.json"
+        if v_file.exists():
+            try:
+                with open(v_file, "r", encoding="utf-8") as f:
+                    return json.load(f)
+            except Exception:
+                pass
+        return {"active_version": 0, "versions": []}
+
+    def _save_versions(self, slug: str, beat_id: str, data: Dict[str, Any]):
+        hist_dir = self._get_history_dir(slug, beat_id)
+        v_file = hist_dir / "versions.json"
+        with open(v_file, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+
+    def rollback_keyframe(self, slug: str, beat_id: str, target_version: int) -> Optional[Path]:
+        """
+        Rolls back keyframe for beat_id to target_version from history.
+        """
+        hist_dir = self._get_history_dir(slug, beat_id)
+        v_data = self._load_versions(slug, beat_id)
+        target_img = hist_dir / f"v{target_version}.png"
+
+        if not target_img.exists():
+            logger.error(f"Version v{target_version} not found for {beat_id} in {slug}")
+            return None
+
+        out_img = PROJECTS_DIR / slug / "keyframes" / f"{beat_id}.png"
+        shutil.copy2(target_img, out_img)
+
+        # Update active status in versions.json
+        for v in v_data.get("versions", []):
+            if v.get("version") == target_version:
+                v["status"] = "active"
+            elif v.get("status") == "active":
+                v["status"] = "replaced"
+        v_data["active_version"] = target_version
+        self._save_versions(slug, beat_id, v_data)
+
+        logger.info(f"Rolled back {beat_id} in {slug} to version v{target_version}")
+        return out_img
+
+    def get_keyframe_versions(self, slug: str, beat_id: str) -> Dict[str, Any]:
+        return self._load_versions(slug, beat_id)
+
+    def get_active_keyframe_prompt(self, slug: str, beat_id: str) -> str:
+        """
+        Returns the full active FLUX prompt for beat_id from versions.json,
+        or reconstructs it from beats.json if not yet archived.
+        """
+        v_data = self._load_versions(slug, beat_id)
+        active_v = v_data.get("active_version")
+        for v in v_data.get("versions", []):
+            if v.get("version") == active_v and v.get("prompt") and v.get("prompt") != "Original keyframe":
+                return v["prompt"]
+
+        beats_file = PROJECTS_DIR / slug / "beats.json"
+        if beats_file.exists():
+            with open(beats_file, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            target_beat = next((b for b in data.get("beats", []) if b.get("id") == beat_id), None)
+            if target_beat:
+                return self.build_clean_asset_prompt(target_beat, data.get("style_block", ""))
+        return ""
+
+    async def _resolve_geo_reference(self, slug: str, beat_data: Dict[str, Any]) -> Optional[Path]:
+        """Resolves an existing geo_reference path or generates one from beat_data['geo_context']."""
+        ref_rel = beat_data.get("geo_reference") or beat_data.get("reference_image")
+        if ref_rel:
+            ref_path = PROJECTS_DIR / slug / ref_rel
+            if ref_path.exists():
+                return ref_path
+
+        geo_ctx = beat_data.get("geo_context")
+        if isinstance(geo_ctx, dict):
+            bid = beat_data.get("id", "beat")
+            out_ref = PROJECTS_DIR / slug / "references" / f"geo_{bid}.png"
+            if not out_ref.exists():
+                hub_name = geo_ctx.get("hub")
+                hub_pt = await geocode_place(hub_name) if hub_name else None
+                conn_pts = []
+                for target in geo_ctx.get("connections", []):
+                    pt = await geocode_place(target)
+                    if pt:
+                        conn_pts.append(pt)
+                await generate_geopolitical_reference_map(
+                    output_path=out_ref,
+                    highlight_brazil_nordeste=bool(geo_ctx.get("highlight_brazil_nordeste", False)),
+                    hub_point=hub_pt,
+                    connections=conn_pts or None,
+                )
+            return out_ref if out_ref.exists() else None
+        return None
+
+    async def generate_single_keyframe(
+        self,
+        slug: str,
+        beat_id: str,
+        prompt_override: Optional[str] = None
+    ) -> Optional[Path]:
+        """
+        Generates or rerolls a specific beat keyframe using local ComfyUI,
+        saving previous versions into keyframes/history/<beat_id>/ for instant rollback.
+        """
+        project_dir = PROJECTS_DIR / slug
+        beats_file = project_dir / "beats.json"
+        if not beats_file.exists():
+            return None
+
+        with open(beats_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        beats = data.get("beats", [])
+        style_block = data.get("style_block", "")
+        target_beat = next((b for b in beats if b.get("id") == beat_id), None)
+        if not target_beat:
+            return None
+
+        keyframes_dir = project_dir / "keyframes"
+        keyframes_dir.mkdir(parents=True, exist_ok=True)
+        out_img = keyframes_dir / f"{beat_id}.png"
+
+        # Manage history and version numbers
+        v_data = self._load_versions(slug, beat_id)
+        hist_dir = self._get_history_dir(slug, beat_id)
+
+        # If active image exists without history, archive it as v1 first
+        if not v_data.get("versions") and out_img.exists():
+            v1_file = hist_dir / "v1.png"
+            shutil.copy2(out_img, v1_file)
+            v_data["versions"].append({
+                "version": 1,
+                "file": "v1.png",
+                "prompt": "Original keyframe",
+                "timestamp": datetime.datetime.now().isoformat(),
+                "status": "replaced"
+            })
+            v_data["active_version"] = 1
+
+        new_version_num = len(v_data.get("versions", [])) + 1
+        version_img = hist_dir / f"v{new_version_num}.png"
+
+        if prompt_override:
+            clean_override = self._strip_text_and_numbers(prompt_override)
+            if "full-bleed 9:16" in clean_override.lower() or len(clean_override) > 180:
+                prompt = clean_override
+            else:
+                prompt = (
+                    f"A full-bleed 9:16 vertical tactile editorial paper illustration in Constructivist, Precisionist, and figurative, didactic Bauhaus style with recognizable real-world elements depicting {clean_override}. "
+                    f"Set against a solid flat paper background, soft directional studio lighting, physical paper drop shadows, "
+                    f"completely textless, numberless, and chart-free, no words, no letters, no digits, no numbers, no data charts, no watermarks."
+                )
+        else:
+            prompt = self.build_clean_asset_prompt(target_beat, style_block)
+
+        geo_ref_path = await self._resolve_geo_reference(slug, target_beat)
+        denoise = float(target_beat.get("geo_denoise", 0.38))
+
+        if geo_ref_path and target_beat.get("geo_direct", False):
+            shutil.copy2(geo_ref_path, version_img)
+            success = True
+        else:
+            success = await self.comfy_client.generate_image(
+                prompt=prompt,
+                output_file=version_img,
+                width=576,
+                height=1024,
+                reference_image=geo_ref_path,
+                denoise=denoise,
+            )
+        if success and version_img.exists():
+            # Copy new version to active keyframe path
+            shutil.copy2(version_img, out_img)
+
+            # Update versions.json
+            for prev in v_data.get("versions", []):
+                if prev.get("status") == "active":
+                    prev["status"] = "replaced"
+
+            v_data["versions"].append({
+                "version": new_version_num,
+                "file": f"v{new_version_num}.png",
+                "prompt": prompt,
+                "timestamp": datetime.datetime.now().isoformat(),
+                "status": "active"
+            })
+            v_data["active_version"] = new_version_num
+            self._save_versions(slug, beat_id, v_data)
+            return out_img
+        return None
+
+    async def generate_all_keyframes(
+        self,
+        slug: str,
+        on_keyframe_ready: Optional[Callable[[str, int, int, Path, Dict[str, Any]], Any]] = None
+    ) -> List[Path]:
+        """
+        Generates paper collage keyframes and invokes callback as each is ready.
+        """
+        project_dir = PROJECTS_DIR / slug
+        beats_file = project_dir / "beats.json"
+        if not beats_file.exists():
+            return []
+
+        with open(beats_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        beats = data.get("beats", [])
+        style_block = data.get("style_block", "")
+        keyframes_dir = project_dir / "keyframes"
+        keyframes_dir.mkdir(parents=True, exist_ok=True)
+
+        generated_paths = []
+
+        for idx, beat in enumerate(beats, 1):
+            bid = beat.get("id", f"beat-{idx:02d}")
+            out_img = keyframes_dir / f"{bid}.png"
+
+            prompt = self.build_clean_asset_prompt(beat, style_block)
+
+            success = await self.comfy_client.generate_image(
+                prompt=prompt,
+                output_file=out_img,
+                width=576,
+                height=1024
+            )
+
+            if success and out_img.exists():
+                hist_dir = self._get_history_dir(slug, bid)
+                v1_file = hist_dir / "v1.png"
+                shutil.copy2(out_img, v1_file)
+                self._save_versions(slug, bid, {
+                    "active_version": 1,
+                    "versions": [{
+                        "version": 1,
+                        "file": "v1.png",
+                        "prompt": prompt,
+                        "timestamp": datetime.datetime.now().isoformat(),
+                        "status": "active"
+                    }]
+                })
+                generated_paths.append(out_img)
+                if on_keyframe_ready:
+                    await on_keyframe_ready(bid, idx, len(beats), out_img, beat)
+
+        return generated_paths
+
+    async def render_video(
+        self,
+        slug: str,
+        comp_id: str = "PaperVerticalShort",
+        on_progress: Optional[Callable[[str], Awaitable[None]]] = None,
+    ) -> Optional[Path]:
+        """
+        Renders the video composition using Remotion with periodic progress callbacks.
+        """
+        project_dir = PROJECTS_DIR / slug
+        renders_dir = project_dir / "renders"
+        renders_dir.mkdir(parents=True, exist_ok=True)
+        output_mp4 = renders_dir / "final.mp4"
+
+        self.last_render_error = ""
+        render_script = SHARED_SCRIPTS_DIR / "render_documentary.py"
+        if render_script.exists():
+            proc = await asyncio.create_subprocess_exec(
+                "python", str(render_script), comp_id, slug,
+                cwd=str(ROOT_DIR),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            import time as _time
+            start_t = _time.time()
+            comm_task = asyncio.create_task(proc.communicate())
+            while not comm_task.done():
+                await asyncio.sleep(15.0)
+                if not comm_task.done() and on_progress:
+                    elapsed = int(_time.time() - start_t)
+                    await on_progress(f"⏳ Rampa trapezoidal + Remotion renderizando <code>{slug}</code>... ({elapsed}s decorridos)")
+            stdout, stderr = await comm_task
+            if proc.returncode == 0 and output_mp4.exists():
+                return output_mp4
+            err_msg = stderr.decode("utf-8", errors="ignore").strip() or stdout.decode("utf-8", errors="ignore").strip()
+            self.last_render_error = err_msg[-600:] if err_msg else f"Exit code {proc.returncode}"
+            logger.error(f"Remotion render failed for {slug}: {self.last_render_error}")
+            return None
+
+        if output_mp4.exists():
+            return output_mp4
+
+        return None
+
+    async def generate_minimax_clip(
+        self,
+        slug: str,
+        beat_id: str,
+        on_progress: Optional[Callable[[str], Awaitable[None]]] = None,
+    ) -> Optional[Path]:
+        """
+        Generates a ~5s animated video clip from the approved keyframe for beat_id
+        using MiniMax-H3-Tiny FewStep in ComfyUI.
+        """
+        self.last_minimax_error = ""
+        project_dir = PROJECTS_DIR / slug
+        beats_file = project_dir / "beats.json"
+        ref_img = project_dir / "keyframes" / f"{beat_id}.png"
+        if not beats_file.exists() or not ref_img.exists():
+            self.last_minimax_error = f"Arquivo beats.json ou fotograma ausente para {slug}/{beat_id}"
+            logger.error(self.last_minimax_error)
+            return None
+
+        with open(beats_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+
+        beats = data.get("beats", [])
+        target_beat = next((b for b in beats if b.get("id") == beat_id), None)
+        if not target_beat:
+            self.last_minimax_error = f"Beat {beat_id} não encontrado em beats.json"
+            return None
+
+        minimax_prompt = target_beat.get("minimax_prompt", "").strip()
+        if not minimax_prompt:
+            scene = self._strip_text_and_numbers(target_beat.get("scene_description", "tactile paper collage"))
+            minimax_prompt = (
+                f"For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\n"
+                f"integrated_multimodal_description: [Shot 1] Editorial paper collage animation in 9:16 vertical framing, completely textless, numberless, and chart-free. "
+                f"The layout and main cutouts from <Picture 1> remain anchored in place while clear, literal physical action animates {scene}.\n"
+                f"overall_soundscape: N/A\nnon_diegetic_music: N/A"
+            )
+        else:
+            lines = minimax_prompt.splitlines()
+            sanitized_lines = []
+            for line in lines:
+                if line.startswith("integrated_multimodal_description:"):
+                    body = line.split("integrated_multimodal_description:", 1)[1]
+                    body = body.replace("[Shot 1]", "__SHOT1__").replace("<Picture 1>", "__PIC1__").replace("9:16", "__AR__")
+                    body = self._strip_text_and_numbers(body)
+                    body = body.replace("__SHOT1__", "[Shot 1]").replace("__PIC1__", "<Picture 1>").replace("__AR__", "9:16")
+                    sanitized_lines.append(f"integrated_multimodal_description: {body}")
+                else:
+                    sanitized_lines.append(line)
+            minimax_prompt = "\n".join(sanitized_lines)
+
+        out_mp4 = project_dir / "clips" / f"{beat_id}.mp4"
+        ok = await self.comfy_client.generate_minimax_clip(
+            ref_image_path=ref_img,
+            prompt_text=minimax_prompt,
+            output_mp4=out_mp4,
+            on_progress=on_progress
+        )
+        if not ok:
+            self.last_minimax_error = self.comfy_client.last_error or "Falha desconhecida no ComfyUI MiniMax"
+            return None
+        return out_mp4 if out_mp4.exists() else None

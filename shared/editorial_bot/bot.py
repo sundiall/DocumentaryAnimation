@@ -1,0 +1,1446 @@
+import asyncio
+import html
+import json
+import logging
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any, Dict, Optional, Set
+
+from .agent_brain import EditorialAgentBrain
+from .comfyui_client import ComfyUIClient
+from .config import (
+    CREDIT_AUTO_APPROVE_UNDER_USD,
+    PROJECTS_DIR,
+    TELEGRAM_ALLOWED_USER_ID,
+    TELEGRAM_BOT_TOKEN,
+)
+from logging.handlers import RotatingFileHandler
+from .credit_guard import CreditGuard
+from .news_curator import NewsCurator
+from .researcher import EditorialResearcher, ensure_dated_slug
+from .telegram_client import TelegramClient, make_callback_data, resolve_callback_slug
+from .video_pipeline import VideoPipelineRunner
+from .taste_engine import TasteEngine
+from .youtube_publisher import (
+    YOUTUBE_CHANNELS,
+    detect_locale_from_slug,
+    has_valid_credentials,
+    upload_video_to_youtube,
+)
+from .instagram_publisher import (
+    INSTAGRAM_ACCOUNTS,
+    has_valid_instagram_credentials,
+    upload_reel_to_instagram,
+)
+
+_log_file = Path(__file__).resolve().parent.parent.parent / "bot_daemon.log"
+_file_handler = RotatingFileHandler(_log_file, maxBytes=5 * 1024 * 1024, backupCount=2, encoding="utf-8")
+_file_handler.setFormatter(logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s"))
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+    handlers=[_file_handler, logging.StreamHandler(sys.stdout)]
+)
+logger = logging.getLogger("editorial_bot")
+
+class EditorialBotDaemon:
+    def __init__(self):
+        if not TELEGRAM_BOT_TOKEN:
+            raise ValueError("TELEGRAM_BOT_TOKEN não configurado no .env")
+
+        self.tg = TelegramClient(TELEGRAM_BOT_TOKEN)
+        self.allowed_user_id = str(TELEGRAM_ALLOWED_USER_ID).strip()
+        self.curator = NewsCurator()
+        self.researcher = EditorialResearcher()
+        self.comfy = ComfyUIClient()
+        self.credit_guard = CreditGuard(threshold_usd=CREDIT_AUTO_APPROVE_UNDER_USD)
+        self.video_pipeline = VideoPipelineRunner(comfy_client=self.comfy)
+        self.taste_engine = TasteEngine()
+
+        # In-memory session state per active topic
+        self.current_proposals: Dict[str, Dict[str, Any]] = {}
+        self.current_angles: Dict[str, Dict[str, Any]] = {}
+        self.current_visuals: Dict[str, Dict[str, Any]] = {}
+
+        self.active_topic: Optional[Dict[str, Any]] = None
+        self.active_angle: Optional[Dict[str, Any]] = None
+        self.active_visual: Optional[Dict[str, Any]] = None
+        self.active_project_slug: Optional[str] = None
+        self.pending_topic_text: Optional[str] = None
+
+        self.current_state: str = "IDLE"  # IDLE, STAGE_1_TOPICS, STAGE_2_ANGLES, STAGE_3_VISUALS, STAGE_4_SCRIPT, STAGE_5_KEYFRAMES
+        self.editing_beat_id: Optional[str] = None
+        self.editing_base_prompt: Optional[str] = None
+        self.approved_beats: Dict[str, Set[str]] = {}
+        self.active_clip_tasks: Dict[tuple, asyncio.Task] = {}
+        self.clip_task_status: Dict[tuple, Dict[str, Any]] = {}
+        self.active_publish_tasks: Dict[str, asyncio.Task] = {}
+        self._minimax_semaphore = asyncio.Semaphore(1)
+        self._slug_aliases: Dict[str, str] = {}
+        self.agent = EditorialAgentBrain()
+        self.agent.load_session(self)
+
+    def _cb(self, action: str, slug: str, *extra: Any) -> str:
+        return make_callback_data(action, slug, *extra, aliases=self._slug_aliases)
+
+    def _resolve_slug(self, token: str) -> str:
+        return resolve_callback_slug(token, aliases=self._slug_aliases, projects_dir=PROJECTS_DIR)
+
+    def is_authorized(self, user_id: int) -> bool:
+        if not self.allowed_user_id:
+            self.allowed_user_id = str(user_id)
+            logger.info(f"Auto-paired to user ID: {user_id}")
+            return True
+        return str(user_id) == self.allowed_user_id
+
+    async def register_commands(self):
+        """Register Telegram slash commands menu so options appear when user types '/'."""
+        commands = [
+            {"command": "pautas", "description": "Investigar notícias e ver opções em alta"},
+            {"command": "restart", "description": "Reiniciar bot e limpar fila/histórico do agente"},
+            {"command": "status", "description": "Verificar se o bot está online e seu estado atual"},
+            {"command": "comfyui", "description": "Verificar status do gerador de imagens"},
+            {"command": "start", "description": "Menu inicial e orientações"}
+        ]
+        ok = await self.tg.set_my_commands(commands)
+        if ok:
+            logger.info("Comandos do Telegram registrados com sucesso.")
+
+    async def handle_start(self, chat_id: int):
+        text = (
+            "🔬 <b>Estúdio Editorial de Vídeos Explicativos</b>\n\n"
+            "Bem-vindo ao fluxo de produção de vídeos curtos (ciência, tecnologia e saúde no Brasil e no mundo).\n\n"
+            "<b>Fluxo em 4 Etapas:</b>\n"
+            "1. 📰 <b>Pautas em Alta:</b> Notícias com métricas reais de viralidade.\n"
+            "2. 🎯 <b>Enfoque Editorial:</b> 3 opções de abordagem e por que viralizam.\n"
+            "3. 🎨 <b>Direção Visual:</b> 3 opções de estilo visual e diagramas.\n"
+            "4. 🎬 <b>Roteiro & Fotogramas:</b> 61s exatos e revisão de imagem por imagem antes do vídeo.\n\n"
+            "<i>Toque abaixo para ver as pautas de hoje:</i>"
+        )
+        markup = {
+            "inline_keyboard": [
+                [{"text": "📰 Ver Pautas em Alta", "callback_data": "cmd:fetch_news"}],
+                [{"text": "⚙️ Status do ComfyUI", "callback_data": "cmd:comfy_status"}]
+            ]
+        }
+        await self.tg.send_message(chat_id, text, reply_markup=markup)
+
+    # --- ETAPA 1: Pautas com Título, Resumo e Viralidade (Botões: 1, 2, 3) ---
+    async def handle_fetch_news(self, chat_id: int):
+        status_msg = await self.tg.send_message(
+            chat_id,
+            "🔍 <b>[Status: Buscando Pautas em Alta]</b>\n"
+            "• Iniciando conexão com feeds RSS...\n"
+            "<i>Aguarde alguns segundos...</i>"
+        )
+
+        async def report_progress(msg_text: str):
+            if status_msg and "message_id" in status_msg:
+                try:
+                    await self.tg.edit_message_text(chat_id, status_msg["message_id"], msg_text)
+                except Exception:
+                    pass
+
+        try:
+            proposals = await self.curator.get_yesterday_news_proposals(on_progress=report_progress)
+            self.current_proposals = {p["id"]: p for p in proposals}
+            self.current_state = "STAGE_1_TOPICS"
+
+            msg_data = self.curator.format_proposals_message(proposals)
+            if status_msg and "message_id" in status_msg:
+                await self.tg.edit_message_text(
+                    chat_id,
+                    status_msg["message_id"],
+                    msg_data["text"],
+                    reply_markup=msg_data["reply_markup"]
+                )
+            else:
+                await self.tg.send_message(chat_id, msg_data["text"], reply_markup=msg_data["reply_markup"])
+        except Exception as e:
+            logger.error(f"Error fetching news: {e}", exc_info=True)
+            err_text = f"❌ <b>Erro ao buscar notícias:</b> <code>{e}</code>\n<i>Tente novamente com /pautas.</i>"
+            if status_msg and "message_id" in status_msg:
+                await self.tg.edit_message_text(chat_id, status_msg["message_id"], err_text)
+            else:
+                await self.tg.send_message(chat_id, err_text)
+
+    @staticmethod
+    def _format_dated_slug(raw_slug: str) -> str:
+        return ensure_dated_slug(raw_slug)
+
+    # --- ETAPA 2: Seleção do Tema -> Sugestão de 3 Enfoques Editoriais ---
+    async def handle_select_topic(self, chat_id: int, topic_id: str):
+        topic = self.current_proposals.get(topic_id)
+        if not topic:
+            await self.tg.send_message(chat_id, "⚠️ Pauta não encontrada. Use /pautas para atualizar.")
+            return
+
+        dated_slug = self._format_dated_slug(topic["slug"])
+        topic["slug"] = dated_slug
+        self.active_topic = topic
+        self.active_project_slug = dated_slug
+        self.current_state = "STAGE_2_ANGLES"
+
+        await self.tg.send_message(chat_id, f"🎯 <i>Tema selecionado: <b>{topic['title']}</b>\nGerando 3 enfoques editoriais com potencial de viralização...</i>")
+
+        try:
+            angles = await self.researcher.generate_angles(topic)
+            self.current_angles = {a["id"]: a for a in angles}
+
+            text = f"🎯 <b>Enfoques Editoriais para:</b> <i>{topic['title']}</i>\n\n"
+            buttons_row = []
+            for i, a in enumerate(angles, 1):
+                text += f"<b>[{i}] {a['title']}</b>\n"
+                text += f"📖 <b>Foco:</b> {a['focus']}\n"
+                text += f"🚀 <b>Por que viraliza:</b> <i>{a['viral_why']}</i>\n\n"
+                buttons_row.append({"text": str(i), "callback_data": f"sel_angle:{a['id']}"})
+
+            text += "👉 <i>Selecione o número do enfoque desejado ou envie uma mensagem descrevendo seu próprio enfoque específico:</i>"
+            markup = {"inline_keyboard": [buttons_row]}
+            await self.tg.send_message(chat_id, text, reply_markup=markup)
+
+        except Exception as e:
+            logger.error(f"Error generating angles: {e}")
+            await self.tg.send_message(chat_id, f"❌ Erro ao gerar enfoques: {e}")
+
+    # --- ETAPA 3: Seleção do Enfoque -> Sugestão de 3 Opções de Visual ---
+    async def handle_select_angle(self, chat_id: int, angle_id: str):
+        angle = self.current_angles.get(angle_id)
+        if not angle or not self.active_topic:
+            await self.tg.send_message(chat_id, "⚠️ Enfoque expirado. Selecione novamente via /pautas.")
+            return
+
+        self.active_angle = angle
+        self.current_state = "STAGE_3_VISUALS"
+
+        await self.tg.send_message(chat_id, f"🎨 <i>Enfoque escolhido: <b>{angle['title']}</b>\nCriando 3 opções de direção visual e esquemas animados...</i>")
+
+        try:
+            visuals = await self.researcher.generate_visual_options(self.active_topic, angle)
+            self.current_visuals = {v["id"]: v for v in visuals}
+
+            text = f"🎨 <b>Opções de Direção Visual:</b>\n\n"
+            buttons_row = []
+            for i, v in enumerate(visuals, 1):
+                text += f"<b>[{i}] {v['title']}</b>\n"
+                text += f"🖌️ <b>Elementos:</b> {v['description']}\n\n"
+                buttons_row.append({"text": str(i), "callback_data": f"sel_vis:{v['id']}"})
+
+            text += "👉 <i>Selecione o número do visual desejado ou descreva seu próprio estilo visual:</i>"
+            markup = {"inline_keyboard": [buttons_row]}
+            await self.tg.send_message(chat_id, text, reply_markup=markup)
+
+        except Exception as e:
+            logger.error(f"Error generating visuals: {e}")
+            await self.tg.send_message(chat_id, f"❌ Erro ao gerar opções visuais: {e}")
+
+    # --- ETAPA 4: Seleção do Visual -> Geração do Roteiro de 5 Beats (61s) ---
+    async def handle_select_visual(self, chat_id: int, visual_id: str):
+        visual = self.current_visuals.get(visual_id)
+        if not visual or not self.active_topic or not self.active_angle:
+            await self.tg.send_message(chat_id, "⚠️ Dados incompletos. Reinicie via /pautas.")
+            return
+
+        self.active_visual = visual
+        self.current_state = "STAGE_4_SCRIPT"
+        slug = self.active_project_slug or self.active_topic["slug"]
+        self.approved_beats[slug] = set()
+
+        await self.tg.send_message(chat_id, f"📝 <i>Visual selecionado: <b>{visual['title']}</b>\nEstruturando roteiro de 5 beats (61s exatos)...</i>")
+
+        try:
+            result = await self.researcher.generate_beats_and_script(
+                slug=slug,
+                topic=self.active_topic,
+                angle=self.active_angle,
+                visual=visual
+            )
+            await self.send_script_result(chat_id, result)
+        except Exception as e:
+            logger.error(f"Error generating script: {e}")
+            await self.tg.send_message(chat_id, f"❌ Erro ao gerar roteiro: {e}")
+
+    def _has_existing_visuals(self, slug: str) -> bool:
+        proj_dir = PROJECTS_DIR / slug
+        kf_dir = proj_dir / "keyframes"
+        clips_dir = proj_dir / "clips"
+        has_kf = kf_dir.exists() and any(kf_dir.glob("beat-*.png"))
+        has_clips = clips_dir.exists() and any(clips_dir.glob("beat-*.mp4"))
+        return has_kf or has_clips
+
+    async def send_script_result(self, chat_id: int, result: Dict[str, Any]):
+        """Sends full untruncated script across separate messages if needed, with buttons on the last message."""
+        messages = result.get("telegram_messages") or [result.get("telegram_summary", "")]
+        markup = result.get("markup")
+        slug = result.get("slug") or self.active_project_slug
+        if markup and slug and self._has_existing_visuals(slug):
+            markup = json.loads(json.dumps(markup))
+            kb = markup.setdefault("inline_keyboard", [])
+            if not any("skip_to_visuals:" in btn.get("callback_data", "") for row in kb for btn in row):
+                kb.append([{"text": "⏭️ Saltar (Usar Fotogramas/Clipes Existentes)", "callback_data": f"skip_to_visuals:{slug}"}])
+        for idx, msg in enumerate(messages):
+            is_last = idx == len(messages) - 1
+            await self.tg.send_message(chat_id, msg, reply_markup=markup if is_last else None)
+
+    # --- ETAPA 5: Geração de Fotogramas no ComfyUI com Progresso em Tempo Real ---
+    async def handle_generate_keyframes(self, chat_id: int, slug: str):
+        self.current_state = "STAGE_5_KEYFRAMES"
+        if slug not in self.approved_beats:
+            self.approved_beats[slug] = set()
+
+        await self.tg.send_message(
+            chat_id,
+            f"🎨 <b>Iniciando produção para <code>{slug}</code></b>\n"
+            f"• Modelo: <code>FLUX.1 [schnell] GGUF Q4 (Apache 2.0 Monetizável)</code>\n"
+            f"• Verificando conexão com ComfyUI..."
+        )
+
+        if not await self.comfy.ensure_running():
+            await self.tg.send_message(chat_id, "❌ Não foi possível iniciar o ComfyUI local. Verifique os caminhos.")
+            return
+
+        # 1. Voiceover
+        await self.tg.send_message(chat_id, "🎙️ <b>[1/2] Sintetizando locução em português brasileiro...</b>")
+        ok_vo = await self.video_pipeline.generate_voiceover(slug)
+        if ok_vo:
+            full_mp3 = await self.video_pipeline.build_full_narration_mp3(slug)
+            if full_mp3 and full_mp3.exists():
+                await self.tg.send_audio(
+                    chat_id,
+                    full_mp3,
+                    caption=f"🎙️ <b>Narração completa gerada:</b> <code>{slug}</code>",
+                    title=f"Narração - {slug}",
+                    performer="Sundiall Editorial",
+                )
+            else:
+                audio_dir = PROJECTS_DIR / slug / "audio"
+                for mp3_path in sorted(audio_dir.glob("beat-*.mp3")) if audio_dir.exists() else []:
+                    await self.tg.send_audio(
+                        chat_id,
+                        mp3_path,
+                        caption=f"🎙️ <b>{mp3_path.stem}</b> (<code>{slug}</code>)",
+                        title=f"{slug} - {mp3_path.stem}",
+                        performer="Sundiall Editorial",
+                    )
+        else:
+            await self.tg.send_message(chat_id, f"⚠️ Falha ao sintetizar o áudio de narração para <code>{slug}</code>.")
+
+        # 2. Keyframes
+        await self.tg.send_message(
+            chat_id,
+            "🎨 <b>[2/2] Renderizando os 5 fotogramas no ComfyUI...</b>\n"
+            "<i>(Tempo estimado: ~20-25s por imagem na sua RTX 5070. Cada uma será enviada assim que concluir)</i>"
+        )
+
+        async def on_keyframe_ready(bid: str, idx: int, total: int, img_path: Path, beat_data: Dict[str, Any]):
+            v_data = self.video_pipeline.get_keyframe_versions(slug, bid)
+            v_count = len(v_data.get("versions", []))
+            active_v = v_data.get("active_version", 1)
+
+            full_narration = beat_data.get("narration", "").strip()
+            full_caption = (
+                f"📸 <b>Fotograma Beat {idx}/{total}:</b> {beat_data.get('title')}\n"
+                f"🗣️ <i>\"{full_narration}\"</i>\n"
+                f"🏷️ <i>Versão Ativa: v{active_v}</i>"
+            )
+            narration_overflow = len(full_caption) > 1000
+            caption = (
+                f"📸 <b>Fotograma Beat {idx}/{total}:</b> {beat_data.get('title')}\n"
+                f"🏷️ <i>Versão Ativa: v{active_v}</i>"
+                if narration_overflow else full_caption
+            )
+            buttons = [
+                {"text": "✅ Aprovar", "callback_data": self._cb("kf_approve", slug, bid)},
+                {"text": "🔄 Reroll", "callback_data": self._cb("kf_reroll", slug, bid)},
+                {"text": "✏️ Modificar", "callback_data": self._cb("kf_edit", slug, bid)}
+            ]
+            rows = [buttons]
+            if v_count > 1:
+                rows.append([{"text": f"⏮️ Versões Anteriores ({v_count} salvas)", "callback_data": self._cb("kf_versions", slug, bid)}])
+
+            await self.tg.send_photo(chat_id, img_path, caption=caption, reply_markup={"inline_keyboard": rows})
+            if narration_overflow and full_narration:
+                await self.tg.send_message(
+                    chat_id,
+                    f"🗣️ <b>Locução completa ({bid}):</b>\n<i>\"{html.escape(full_narration)}\"</i>"
+                )
+            full_prompt = self.video_pipeline.get_active_keyframe_prompt(slug, bid)
+            if full_prompt:
+                await self.tg.send_message(
+                    chat_id,
+                    f"📝 <b>Prompt FLUX completo ({bid} · v{active_v}):</b>\n<pre>{html.escape(full_prompt)}</pre>"
+                )
+
+        await self.video_pipeline.generate_all_keyframes(slug, on_keyframe_ready=on_keyframe_ready)
+        await self.send_keyframe_summary(chat_id, slug)
+
+    async def send_keyframe_summary(self, chat_id: int, slug: str):
+        approved = self.approved_beats.get(slug, set())
+        project_dir = PROJECTS_DIR / slug
+        beats_file = project_dir / "beats.json"
+        total_beats = 5
+        beat_ids = []
+        if beats_file.exists():
+            try:
+                import json as _json
+                with open(beats_file, "r", encoding="utf-8") as _f:
+                    beat_ids = [b.get("id") for b in _json.load(_f).get("beats", []) if b.get("id")]
+                total_beats = len(beat_ids) or total_beats
+            except Exception:
+                pass
+
+        clips_dir = project_dir / "clips"
+        clips_ready = sum(1 for bid in beat_ids if (clips_dir / f"{bid}.mp4").exists())
+
+        text = (
+            f"📊 <b>Fotogramas de <code>{slug}</code></b>\n"
+            f"• <b>Fotogramas aprovados:</b> {len(approved)}/{total_beats}\n"
+            f"• <b>Clipes MiniMax (~5s) gerados:</b> {clips_ready}/{total_beats}\n\n"
+            f"👉 Toque em <b>✅ Aprovar</b> em cada fotograma acima para disparar a animação MiniMax-H3-Tiny (~5s). "
+            f"Quando todos os clipes estiverem prontos, liberaremos o render final no Remotion."
+        )
+        rows = []
+        if clips_ready >= total_beats:
+            rows.append([{"text": "🎬 Renderizar Vídeo MP4 Final (Remotion)", "callback_data": self._cb("start_video_render", slug)}])
+        rows.append([{"text": "🔄 Reroll de Todos os Fotogramas", "callback_data": self._cb("kf_reroll_all", slug)}])
+
+        await self.tg.send_message(chat_id, text, reply_markup={"inline_keyboard": rows})
+
+    async def handle_reroll_keyframe(self, chat_id: int, slug: str, bid: str, prompt_override: Optional[str] = None):
+        await self.tg.send_message(chat_id, f"🔄 <i>Regenerando fotograma no ComfyUI para <b>{bid}</b>...</i>")
+        out_img = await self.video_pipeline.generate_single_keyframe(
+            slug=slug,
+            beat_id=bid,
+            prompt_override=prompt_override
+        )
+        if out_img and out_img.exists():
+            v_data = self.video_pipeline.get_keyframe_versions(slug, bid)
+            v_count = len(v_data.get("versions", []))
+            active_v = v_data.get("active_version", 1)
+
+            caption = (
+                f"✨ <b>Novo Fotograma para {bid} (v{active_v})</b>\n"
+                f"Aprova o resultado?"
+            )
+            buttons = [
+                {"text": "✅ Aprovar", "callback_data": self._cb("kf_approve", slug, bid)},
+                {"text": "🔄 Outro Reroll", "callback_data": self._cb("kf_reroll", slug, bid)},
+                {"text": "✏️ Ajustar Prompt", "callback_data": self._cb("kf_edit", slug, bid)}
+            ]
+            rows = [buttons]
+            if v_count > 1:
+                rows.append([{"text": f"⏮️ Ver / Restaurar Versão ({active_v}/{v_count})", "callback_data": self._cb("kf_versions", slug, bid)}])
+
+            await self.tg.send_photo(chat_id, out_img, caption=caption, reply_markup={"inline_keyboard": rows})
+            full_prompt = self.video_pipeline.get_active_keyframe_prompt(slug, bid)
+            if full_prompt:
+                await self.tg.send_message(
+                    chat_id,
+                    f"📝 <b>Prompt FLUX completo ({bid} · v{active_v}):</b>\n<pre>{html.escape(full_prompt)}</pre>"
+                )
+        else:
+            await self.tg.send_message(chat_id, f"⚠️ Falha ao regenerar fotograma para {bid}.")
+
+    async def handle_generate_narration(self, chat_id: int, slug: str) -> bool:
+        """Generates ONLY the TTS voiceover from beats.json and sends the audio to Telegram."""
+        await self.tg.send_message(
+            chat_id,
+            f"🎙️ <i>Gerando apenas a narração (edge-tts) para <code>{slug}</code> sem alterar fotogramas ou clipes...</i>"
+        )
+        ok = await self.video_pipeline.generate_voiceover(slug)
+        if not ok:
+            await self.tg.send_message(chat_id, f"❌ Falha ao gerar a narração para <code>{slug}</code>.")
+            return False
+
+        project_dir = PROJECTS_DIR / slug
+        audio_dir = project_dir / "audio"
+        beats_file = project_dir / "beats.json"
+        beat_ids = []
+        if beats_file.exists():
+            try:
+                beat_ids = [b.get("id") for b in json.loads(beats_file.read_text(encoding="utf-8")).get("beats", []) if b.get("id")]
+            except Exception:
+                beat_ids = []
+        clips_dir = project_dir / "clips"
+        clips_ready = bool(beat_ids) and all((clips_dir / f"{bid}.mp4").exists() for bid in beat_ids)
+
+        markup = None
+        if clips_ready:
+            markup = {
+                "inline_keyboard": [
+                    [{"text": "🎬 Renderizar Vídeo MP4 Final (Remotion)", "callback_data": self._cb("start_video_render", slug)}]
+                ]
+            }
+
+        full_mp3 = await self.video_pipeline.build_full_narration_mp3(slug)
+        if full_mp3 and full_mp3.exists():
+            res = await self.tg.send_audio(
+                chat_id,
+                full_mp3,
+                caption=f"🎙️ <b>Narração completa atualizada:</b> <code>{slug}</code>",
+                title=f"Narração - {slug}",
+                performer="Sundiall Editorial",
+                reply_markup=markup,
+            )
+            if res:
+                return True
+
+        sent_any = False
+        mp3_files = [audio_dir / f"{bid}.mp3" for bid in beat_ids if (audio_dir / f"{bid}.mp3").exists()]
+        if not mp3_files and audio_dir.exists():
+            mp3_files = sorted(audio_dir.glob("beat-*.mp3"))
+        for idx, mp3_path in enumerate(mp3_files):
+            is_last = idx == len(mp3_files) - 1
+            res = await self.tg.send_audio(
+                chat_id,
+                mp3_path,
+                caption=f"🎙️ <b>{mp3_path.stem}</b> (<code>{slug}</code>)",
+                title=f"{slug} - {mp3_path.stem}",
+                performer="Sundiall Editorial",
+                reply_markup=markup if is_last else None,
+            )
+            sent_any = sent_any or bool(res)
+        if not sent_any:
+            await self.tg.send_message(chat_id, f"⚠️ Narração gerada, mas nenhum arquivo MP3 foi encontrado em <code>{slug}/audio</code>.")
+        return sent_any
+
+    # --- ETAPA 6: Renderização do Vídeo Final em Remotion ---
+    async def handle_render_video(self, chat_id: int, slug: str):
+        render_status_msg = await self.tg.send_message(
+            chat_id,
+            f"🎬 <b>Iniciando montagem e renderização do vídeo para <code>{slug}</code></b>\n"
+            f"• Formato: 9:16 Vertical Reel (1080x1920 @ 30fps)\n"
+            f"• Aplicando rampa trapezoidal + composição Remotion..."
+        )
+
+        async def _report_render_progress(msg_text: str):
+            if render_status_msg and "message_id" in render_status_msg:
+                try:
+                    await self.tg.edit_message_text(chat_id, render_status_msg["message_id"], msg_text)
+                except Exception:
+                    pass
+
+        try:
+            video_path = await self.video_pipeline.render_video(slug, on_progress=_report_render_progress)
+        except Exception as e:
+            logger.error(f"Unhandled render_video error for {slug}: {e}", exc_info=True)
+            self.video_pipeline.last_render_error = str(e)
+            video_path = None
+        self.current_state = "IDLE"
+
+        if video_path and video_path.exists():
+            is_base = "/locales/" not in slug
+            kb_rows = [
+                [
+                    {"text": "🚀 Publicar YT + IG", "callback_data": self._cb("approve_video", slug)},
+                    {"text": "📸 Publicar Instagram", "callback_data": self._cb("approve_instagram", slug)},
+                ],
+                [
+                    {"text": "✏️ Solicitar Ajuste", "callback_data": self._cb("modify_video", slug)}
+                ]
+            ]
+            if is_base:
+                kb_rows.append([
+                    {"text": "🇺🇸 Renderizar EN-US", "callback_data": self._cb("loc_render", slug, "en_us")},
+                    {"text": "🇲🇽 Renderizar ES-MX", "callback_data": self._cb("loc_render", slug, "es_mx")}
+                ])
+                kb_rows.append([{"text": "🌐 Renderizar EN-US + ES-MX", "callback_data": self._cb("loc_render", slug, "both")}])
+            kb_rows.append([{"text": "📰 Nova Pauta", "callback_data": "cmd:fetch_news"}])
+            markup = {"inline_keyboard": kb_rows}
+
+            await self._send_video_with_fallback(
+                chat_id,
+                video_path,
+                caption=f"🎉 <b>Vídeo Pronto:</b> <code>{slug}</code>",
+                reply_markup=markup
+            )
+        else:
+            err_detail = self.video_pipeline.last_render_error or "Erro desconhecido no render_documentary.py"
+            await self.tg.send_message(
+                chat_id,
+                f"❌ <b>Falha ao renderizar vídeo final de <code>{slug}</code>:</b>\n"
+                f"<pre>{err_detail[-500:]}</pre>",
+                reply_markup={
+                    "inline_keyboard": [
+                        [{"text": "🔄 Tentar Render Novamente", "callback_data": self._cb("start_video_render", slug)}],
+                        [{"text": "📰 Ver Mais Pautas", "callback_data": "cmd:fetch_news"}]
+                    ]
+                }
+            )
+
+    async def _send_video_with_fallback(
+        self,
+        chat_id: int,
+        video_path: Path,
+        caption: str,
+        reply_markup: Optional[Dict[str, Any]] = None,
+    ):
+        """Sends MP4 to Telegram; compresses a lightweight _tg.mp4 copy if >45MB or upload fails."""
+        size_mb = video_path.stat().st_size / (1024 * 1024)
+        sent = None
+        if size_mb <= 45.0:
+            sent = await self.tg.send_video(chat_id, video_path, caption=caption, reply_markup=reply_markup)
+
+        if not sent:
+            import subprocess as _sp
+            tg_copy = video_path.with_name(f"{video_path.stem}_tg.mp4")
+            await self.tg.send_message(
+                chat_id,
+                f"📦 <i>Otimizando cópia leve de <code>{video_path.name}</code> ({size_mb:.1f} MB) para envio no Telegram...</i>"
+            )
+            cmd = [
+                "ffmpeg", "-i", str(video_path),
+                "-c:v", "libx264", "-crf", "26", "-preset", "veryfast",
+                "-c:a", "aac", "-b:a", "128k", "-movflags", "+faststart",
+                str(tg_copy), "-y"
+            ]
+            proc = await asyncio.to_thread(_sp.run, cmd, capture_output=True)
+            if proc.returncode == 0 and tg_copy.exists():
+                sent = await self.tg.send_video(chat_id, tg_copy, caption=caption, reply_markup=reply_markup)
+
+        if not sent:
+            await self.tg.send_message(
+                chat_id,
+                f"⚠️ <b>Vídeo renderizado em disco, mas falhou o envio ao Telegram:</b>\n<code>{video_path}</code>",
+                reply_markup=reply_markup
+            )
+
+    async def handle_localize_and_render(
+        self,
+        chat_id: int,
+        base_slug: str,
+        mode: str,
+        custom_instructions: Optional[str] = None,
+    ):
+        targets = ["en_us", "es_mx"] if mode == "both" else [mode]
+        for loc in targets:
+            flag = "🇺🇸" if loc == "en_us" else "🇲🇽"
+            await self.tg.send_message(
+                chat_id,
+                f"{flag} <b>Localizando e renderizando <code>{base_slug}</code> ({loc.upper()})...</b>\n"
+                f"<i>Reutilizando keyframes e clipes MiniMax existentes (sem duplicar mídia).</i>"
+            )
+            try:
+                loc_slug = await self.researcher.localize_beats_json(
+                    base_slug, loc, custom_instructions=custom_instructions
+                )
+                ok_tts = await self.video_pipeline.generate_voiceover(loc_slug)
+                if not ok_tts:
+                    await self.tg.send_message(chat_id, f"❌ Falha ao sintetizar locução TTS para <code>{loc_slug}</code>.")
+                    continue
+                await self.handle_render_video(chat_id, loc_slug)
+            except Exception as e:
+                logger.error(f"Localization render error for {base_slug}/{loc}: {e}", exc_info=True)
+                await self.tg.send_message(chat_id, f"❌ Erro ao localizar <code>{loc}</code>: <pre>{html.escape(str(e))}</pre>")
+
+    async def handle_publish_youtube(self, chat_id: int, slug: str, force: bool = False):
+        locale = detect_locale_from_slug(slug)
+        ch = YOUTUBE_CHANNELS[locale]
+        if not has_valid_credentials(locale):
+            await self.tg.send_message(
+                chat_id,
+                f"⚠️ <b>YouTube não autenticado para {ch['flag']} {ch['name']} ({ch['handle']})</b>\n\n"
+                f"Execute no terminal:\n"
+                f"<code>python shared/scripts/auth_youtube.py --locale {locale}</code>",
+            )
+            return
+
+        existing_task = self.active_publish_tasks.get(slug)
+        if existing_task and not existing_task.done():
+            await self.tg.send_message(
+                chat_id,
+                f"⏳ <b>Publicação já em andamento</b> para {ch['flag']} <code>{slug}</code>.",
+            )
+            return
+
+        receipt_path = PROJECTS_DIR / slug / "youtube_publish.json"
+        if receipt_path.exists() and not force:
+            try:
+                existing_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                if existing_receipt.get("url"):
+                    await self.tg.send_message(
+                        chat_id,
+                        f"ℹ️ <b>Vídeo já publicado anteriormente!</b>\n"
+                        f"• Canal: {ch['flag']} <b>{ch['name']}</b> (<code>{ch['handle']}</code>)\n"
+                        f"• Título: <b>{html.escape(existing_receipt.get('title', slug))}</b>\n"
+                        f"• Link: {existing_receipt['url']}",
+                    )
+                    return
+            except Exception:
+                pass
+
+        status_msg = await self.tg.send_message(
+            chat_id,
+            f"📤 <b>Publicando no YouTube...</b>\n"
+            f"• Canal: {ch['flag']} <b>{ch['name']}</b> (<code>{ch['handle']}</code>)\n"
+            f"• Projeto: <code>{slug}</code>\n"
+            f"<i>Gerando título/descrição SEO e enviando vídeo...</i>",
+        )
+        status_msg_id = status_msg.get("message_id") if isinstance(status_msg, dict) else None
+
+        async def _on_upload_progress(pct: int):
+            if status_msg_id:
+                await self.tg.edit_message_text(
+                    chat_id,
+                    status_msg_id,
+                    f"📤 <b>Publicando no YouTube ({pct}%)...</b>\n"
+                    f"• Canal: {ch['flag']} <b>{ch['name']}</b> (<code>{ch['handle']}</code>)\n"
+                    f"• Projeto: <code>{slug}</code>",
+                )
+
+        async def _run_publish():
+            try:
+                result = await upload_video_to_youtube(
+                    slug,
+                    privacy_status="public",
+                    gemini_client=self.researcher.gemini_client,
+                    on_progress=_on_upload_progress,
+                    force=force,
+                )
+                if result.get("already_published"):
+                    await self.tg.send_message(
+                        chat_id,
+                        f"ℹ️ <b>Vídeo já publicado anteriormente!</b>\n"
+                        f"• Canal: {ch['flag']} <b>{result['channel_name']}</b> (<code>{result['channel_handle']}</code>)\n"
+                        f"• Link: {result['url']}",
+                    )
+                    return
+                await self.tg.send_message(
+                    chat_id,
+                    f"✅ <b>Publicado no YouTube (Público)!</b>\n"
+                    f"• Canal: {ch['flag']} <b>{result['channel_name']}</b> (<code>{result['channel_handle']}</code>)\n"
+                    f"• Título: <b>{html.escape(result['title'])}</b>\n"
+                    f"• Link: {result['url']}",
+                    reply_markup={"inline_keyboard": [[{"text": "📰 Nova Pauta", "callback_data": "cmd:fetch_news"}]]},
+                )
+            except Exception as e:
+                logger.error(f"YouTube publish failed for {slug}: {e}", exc_info=True)
+                await self.tg.send_message(
+                    chat_id,
+                    f"❌ <b>Falha ao publicar no YouTube ({ch['handle']}):</b>\n"
+                    f"<pre>{html.escape(str(e)[-600:])}</pre>",
+                )
+
+        self.active_publish_tasks[slug] = asyncio.create_task(_run_publish())
+
+    async def handle_publish_instagram(self, chat_id: int, slug: str, force: bool = False):
+        locale = detect_locale_from_slug(slug)
+        acc = INSTAGRAM_ACCOUNTS[locale]
+        if not has_valid_instagram_credentials(locale):
+            await self.tg.send_message(
+                chat_id,
+                f"⚠️ <b>Instagram não configurado para {acc['flag']} {acc['name']} ({acc['handle']})</b>\n\n"
+                f"Configure <code>shared/credentials/instagram_credentials.json</code> "
+                f"(use <code>instagram_credentials.example.json</code> como modelo) "
+                f"ou defina <code>IG_{locale.upper()}_USER_ID</code> e <code>IG_{locale.upper()}_ACCESS_TOKEN</code> no <code>.env</code>.",
+            )
+            return
+
+        task_key = f"ig:{slug}"
+        existing_task = self.active_publish_tasks.get(task_key)
+        if existing_task and not existing_task.done():
+            await self.tg.send_message(
+                chat_id,
+                f"⏳ <b>Publicação no Instagram já em andamento</b> para {acc['flag']} <code>{slug}</code>.",
+            )
+            return
+
+        receipt_path = PROJECTS_DIR / slug / "instagram_publish.json"
+        if receipt_path.exists() and not force:
+            try:
+                existing_receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+                if existing_receipt.get("url"):
+                    await self.tg.send_message(
+                        chat_id,
+                        f"ℹ️ <b>Reel já publicado anteriormente no Instagram!</b>\n"
+                        f"• Conta: {acc['flag']} <b>{acc['name']}</b> (<code>{acc['handle']}</code>)\n"
+                        f"• Link: {existing_receipt['url']}",
+                    )
+                    return
+            except Exception:
+                pass
+
+        status_msg = await self.tg.send_message(
+            chat_id,
+            f"📸 <b>Publicando Reel no Instagram...</b>\n"
+            f"• Conta: {acc['flag']} <b>{acc['name']}</b> (<code>{acc['handle']}</code>)\n"
+            f"• Projeto: <code>{slug}</code>\n"
+            f"<i>Gerando legenda com fontes verificadas e enviando vídeo...</i>",
+        )
+        status_msg_id = status_msg.get("message_id") if isinstance(status_msg, dict) else None
+
+        async def _on_ig_progress(pct: int):
+            if status_msg_id:
+                await self.tg.edit_message_text(
+                    chat_id,
+                    status_msg_id,
+                    f"📸 <b>Publicando Reel no Instagram ({pct}%)...</b>\n"
+                    f"• Conta: {acc['flag']} <b>{acc['name']}</b> (<code>{acc['handle']}</code>)\n"
+                    f"• Projeto: <code>{slug}</code>",
+                )
+
+        async def _run_ig_publish():
+            try:
+                result = await upload_reel_to_instagram(
+                    slug,
+                    gemini_client=self.researcher.gemini_client,
+                    on_progress=_on_ig_progress,
+                    force=force,
+                )
+                if result.get("already_published"):
+                    await self.tg.send_message(
+                        chat_id,
+                        f"ℹ️ <b>Reel já publicado anteriormente!</b>\n"
+                        f"• Conta: {acc['flag']} <b>{result['account_name']}</b> (<code>{result['account_handle']}</code>)\n"
+                        f"• Link: {result['url']}",
+                    )
+                    return
+                await self.tg.send_message(
+                    chat_id,
+                    f"✅ <b>Reel publicado no Instagram!</b>\n"
+                    f"• Conta: {acc['flag']} <b>{result['account_name']}</b> (<code>{result['account_handle']}</code>)\n"
+                    f"• Link: {result['url']}",
+                    reply_markup={"inline_keyboard": [[{"text": "📰 Nova Pauta", "callback_data": "cmd:fetch_news"}]]},
+                )
+            except Exception as e:
+                logger.error(f"Instagram publish failed for {slug}: {e}", exc_info=True)
+                await self.tg.send_message(
+                    chat_id,
+                    f"❌ <b>Falha ao publicar no Instagram ({acc['handle']}):</b>\n"
+                    f"<pre>{html.escape(str(e)[-600:])}</pre>",
+                )
+
+        self.active_publish_tasks[task_key] = asyncio.create_task(_run_ig_publish())
+
+    async def trigger_approve_and_animate(self, chat_id: int, slug: str, bid: str):
+        if slug not in self.approved_beats:
+            self.approved_beats[slug] = set()
+        self.approved_beats[slug].add(bid)
+
+        total_beats = 5
+        beats_path = PROJECTS_DIR / slug / "beats.json"
+        if beats_path.exists():
+            try:
+                import json as _json
+                with open(beats_path, "r", encoding="utf-8") as _f:
+                    total_beats = len(_json.load(_f).get("beats", [])) or total_beats
+            except Exception:
+                pass
+
+        self.taste_engine.record_feedback(slug, "visual", "positive", f"Fotograma {bid} aprovado", f"Aprovado visual de {bid}")
+        self.agent.save_session(self)
+
+        task_key = (slug, bid)
+        existing_task = self.active_clip_tasks.get(task_key)
+        if existing_task and not existing_task.done():
+            await self.tg.send_message(
+                chat_id,
+                f"⏳ <b>{bid}</b> já está na fila/geração do MiniMax-H3-Tiny."
+            )
+            return
+
+        self.clip_task_status[task_key] = {"status": "queued", "detail": "Na fila do MiniMax-H3-Tiny"}
+        status_clip_msg = await self.tg.send_message(
+            chat_id,
+            f"✅ <b>{bid} aprovado ({len(self.approved_beats[slug])}/{total_beats}).</b>\n"
+            f"🎬 <i>Na fila para gerar animação de ~5s com MiniMax-H3-Tiny para <b>{bid}</b>...</i>"
+        )
+
+        async def _report_minimax_progress(msg_text: str):
+            self.clip_task_status[task_key] = {"status": "running", "detail": msg_text}
+            if status_clip_msg and "message_id" in status_clip_msg:
+                try:
+                    await self.tg.edit_message_text(
+                        chat_id,
+                        status_clip_msg["message_id"],
+                        f"✅ <b>{bid} aprovado ({len(self.approved_beats[slug])}/{total_beats}).</b>\n{msg_text}"
+                    )
+                except Exception:
+                    pass
+
+        async def _run_minimax_for_beat():
+            try:
+                async with self._minimax_semaphore:
+                    self.clip_task_status[task_key] = {"status": "running", "detail": "Iniciando MiniMax-H3-Tiny no ComfyUI..."}
+                    clip_path = await self.video_pipeline.generate_minimax_clip(
+                        slug, bid, on_progress=_report_minimax_progress
+                    )
+                    err_detail = self.video_pipeline.last_minimax_error or "Erro desconhecido no MiniMax-H3-Tiny."
+
+                if clip_path and clip_path.exists():
+                    self.clip_task_status[task_key] = {"status": "done", "detail": "Clipe pronto"}
+                    await self.tg.send_video(
+                        chat_id,
+                        clip_path,
+                        caption=f"🎞️ <b>Clipe MiniMax-H3-Tiny pronto:</b> <code>{slug}/{bid}</code> (~5s)"
+                    )
+                    clips_dir = PROJECTS_DIR / slug / "clips"
+                    ready_count = len([p for p in clips_dir.glob("beat-*.mp4") if "_ramped" not in p.name])
+                    if ready_count >= total_beats:
+                        await self.tg.send_message(
+                            chat_id,
+                            f"🎉 <b>Todos os {total_beats} clipes MiniMax estão prontos para <code>{slug}</code>!</b>\n"
+                            f"Agora podemos aplicar a rampa trapezoidal e montar o vídeo final no Remotion.",
+                            reply_markup={
+                                "inline_keyboard": [
+                                    [{"text": "🎬 Renderizar Vídeo MP4 Final", "callback_data": self._cb("start_video_render", slug)}]
+                                ]
+                            }
+                        )
+                else:
+                    self.clip_task_status[task_key] = {"status": "error", "detail": err_detail}
+                    err_txt = f"❌ <b>Falha no MiniMax para <code>{bid}</code>:</b>\n<pre>{html.escape(err_detail)}</pre>"
+                    if status_clip_msg and "message_id" in status_clip_msg:
+                        await self.tg.edit_message_text(chat_id, status_clip_msg["message_id"], err_txt)
+                    else:
+                        await self.tg.send_message(chat_id, err_txt)
+            except Exception as exc:
+                self.clip_task_status[task_key] = {"status": "error", "detail": str(exc)}
+                logger.error(f"Unhandled MiniMax error for {slug}/{bid}: {exc}", exc_info=True)
+                await self.tg.send_message(
+                    chat_id,
+                    f"❌ <b>Erro inesperado no MiniMax para <code>{bid}</code>:</b>\n<pre>{html.escape(str(exc))}</pre>"
+                )
+
+        task = asyncio.create_task(_run_minimax_for_beat())
+        self.active_clip_tasks[task_key] = task
+
+    async def resume_missing_approved_clips(self, chat_id: int, slug: Optional[str] = None) -> List[str]:
+        """Re-queue MiniMax clip generation for approved beats that are missing their .mp4 clip."""
+        target_slug = slug or self.active_project_slug
+        if not target_slug:
+            return []
+        approved = sorted(self.approved_beats.get(target_slug, set()))
+        if not approved:
+            return []
+
+        project_dir = PROJECTS_DIR / target_slug
+        triggered: List[str] = []
+        for bid in approved:
+            ref_img = project_dir / "keyframes" / f"{bid}.png"
+            clip_mp4 = project_dir / "clips" / f"{bid}.mp4"
+            task_key = (target_slug, bid)
+            existing = self.active_clip_tasks.get(task_key)
+            if ref_img.exists() and not clip_mp4.exists() and not (existing and not existing.done()):
+                await self.trigger_approve_and_animate(chat_id, target_slug, bid)
+                triggered.append(bid)
+        return triggered
+
+    async def build_status_report(self) -> str:
+        """Build a detailed status report including ComfyUI queue and per-beat generation progress."""
+        q = await self.comfy.get_queue_status()
+        comfy_line = (
+            f"🟢 ONLINE (em execução: {q['running']}, na fila: {q['pending']})"
+            if q["online"] else "🔴 OFFLINE"
+        )
+        slug = self.active_project_slug
+        lines = [
+            "🟢 <b>Bot Editorial Online</b>",
+            f"• <b>PID:</b> <code>{os.getpid()}</code>",
+            f"• <b>Estado:</b> <code>{self.current_state}</code>",
+            f"• <b>Projeto ativo:</b> <code>{slug or 'Nenhum'}</code>",
+            f"• <b>ComfyUI:</b> {comfy_line}",
+        ]
+        if not slug:
+            return "\n".join(lines)
+
+        project_dir = PROJECTS_DIR / slug
+        beats_file = project_dir / "beats.json"
+        beat_ids: List[str] = []
+        if beats_file.exists():
+            try:
+                import json as _json
+                with open(beats_file, "r", encoding="utf-8") as _f:
+                    beat_ids = [b.get("id") for b in _json.load(_f).get("beats", []) if b.get("id")]
+            except Exception:
+                pass
+        if not beat_ids:
+            beat_ids = [f"beat-{i:02d}" for i in range(1, 6)]
+
+        approved = self.approved_beats.get(slug, set())
+        ready_clips = 0
+        beat_lines: List[str] = []
+        for bid in beat_ids:
+            kf_ok = (project_dir / "keyframes" / f"{bid}.png").exists()
+            clip_path = project_dir / "clips" / f"{bid}.mp4"
+            task_info = self.clip_task_status.get((slug, bid))
+            active_task = self.active_clip_tasks.get((slug, bid))
+            is_running = bool(active_task and not active_task.done())
+
+            if clip_path.exists():
+                ready_clips += 1
+                size_kb = max(1, clip_path.stat().st_size // 1024)
+                beat_lines.append(f"  • <code>{bid}</code>: ✅ Clipe pronto ({size_kb} KB)")
+            elif is_running and task_info:
+                st_label = "🎬" if task_info.get("status") == "running" else "⏳"
+                detail = html.escape(str(task_info.get("detail", "Em andamento"))[:90])
+                beat_lines.append(f"  • <code>{bid}</code>: {st_label} {detail}")
+            elif bid in approved:
+                if task_info and task_info.get("status") == "error":
+                    detail = html.escape(str(task_info.get("detail", "Erro"))[:80])
+                    beat_lines.append(f"  • <code>{bid}</code>: ❌ Erro ({detail})")
+                else:
+                    beat_lines.append(f"  • <code>{bid}</code>: ⚠️ Aprovado, clipe pendente")
+            elif kf_ok:
+                beat_lines.append(f"  • <code>{bid}</code>: 🖼️ Fotograma aguardando aprovação")
+            else:
+                beat_lines.append(f"  • <code>{bid}</code>: ⬜ Fotograma pendente")
+
+        lines.append(f"• <b>Clipes MiniMax:</b> {ready_clips}/{len(beat_ids)} prontos")
+        lines.extend(beat_lines)
+
+        final_opt = project_dir / "renders" / "final_opt.mp4"
+        final_raw = project_dir / "renders" / "final.mp4"
+        if final_opt.exists() or final_raw.exists():
+            lines.append("• <b>Render final:</b> ✅ MP4 pronto")
+        else:
+            lines.append("• <b>Render final:</b> ⏳ Aguardando renderização")
+
+        return "\n".join(lines)
+
+    async def handle_callback_query(self, query: Dict[str, Any]):
+        cq_id = query["id"]
+        from_user = query["from"]["id"]
+        data = query.get("data", "")
+        chat_id = query["message"]["chat"]["id"]
+
+        if not self.is_authorized(from_user):
+            await self.tg.answer_callback_query(cq_id, "Não autorizado", show_alert=True)
+            return
+
+        if data == "cmd:fetch_news":
+            await self.tg.answer_callback_query(cq_id, "🔍 Buscando pautas em alta...")
+            await self.handle_fetch_news(chat_id)
+        elif data in ["cmd:comfy_status", "cmd:status_comfy"]:
+            await self.tg.answer_callback_query(cq_id, "⚙️ Verificando status...")
+            running = await self.comfy.is_running()
+            status_text = "🟢 ComfyUI está <b>ONLINE</b> em http://127.0.0.1:8188." if running else "🔴 ComfyUI está <b>OFFLINE</b>."
+            markup = None
+            if not running:
+                markup = {"inline_keyboard": [[{"text": "🚀 Ligar ComfyUI", "callback_data": "cmd:start_comfy"}]]}
+            await self.tg.send_message(chat_id, status_text, reply_markup=markup)
+        elif data == "cmd:start_comfy":
+            await self.tg.answer_callback_query(cq_id, "🚀 Iniciando ComfyUI...")
+            await self.tg.send_message(chat_id, "⏳ <i>Iniciando ComfyUI em segundo plano...</i>")
+            ok = await self.comfy.ensure_running(timeout_sec=45)
+            if ok:
+                await self.tg.send_message(chat_id, "✅ ComfyUI online em http://127.0.0.1:8188")
+            else:
+                await self.tg.send_message(chat_id, "❌ Falha ao iniciar o ComfyUI.")
+        elif data.startswith("sel_topic:"):
+            await self.tg.answer_callback_query(cq_id, "🎯 Tema selecionado! Carregando enfoques...")
+            topic_id = data.split(":", 1)[1]
+            await self.handle_select_topic(chat_id, topic_id)
+        elif data.startswith("sel_angle:"):
+            await self.tg.answer_callback_query(cq_id, "🎨 Enfoque escolhido! Gerando visuais...")
+            angle_id = data.split(":", 1)[1]
+            await self.handle_select_angle(chat_id, angle_id)
+        elif data.startswith("sel_vis:"):
+            await self.tg.answer_callback_query(cq_id, "📝 Visual selecionado! Gerando roteiro...")
+            visual_id = data.split(":", 1)[1]
+            await self.handle_select_visual(chat_id, visual_id)
+        elif data.startswith("approve_script:"):
+            await self.tg.answer_callback_query(cq_id, "🚀 Roteiro aprovado! Iniciando produção...")
+            slug = self._resolve_slug(data.split(":", 1)[1])
+            await self.handle_generate_keyframes(chat_id, slug)
+        elif data.startswith("modify_script:"):
+            await self.tg.answer_callback_query(cq_id, "✏️ Modo edição de roteiro")
+            slug = self._resolve_slug(data.split(":", 1)[1])
+            self.current_state = "STAGE_4_SCRIPT"
+            skip_markup = None
+            if self._has_existing_visuals(slug):
+                skip_markup = {
+                    "inline_keyboard": [
+                        [{"text": "⏭️ Saltar (Usar Fotogramas/Clipes Existentes)", "callback_data": f"skip_to_visuals:{slug}"}]
+                    ]
+                }
+            await self.tg.send_message(
+                chat_id,
+                f"✍️ Digite aqui as alterações desejadas no roteiro de <code>{slug}</code> (ou pule para os ativos já gerados):",
+                reply_markup=skip_markup,
+            )
+        elif data.startswith("skip_to_visuals:"):
+            await self.tg.answer_callback_query(cq_id, "⏭️ Usando fotogramas/clipes existentes...")
+            slug = self._resolve_slug(data.split(":", 1)[1])
+            await self.tg.send_message(chat_id, f"⏭️ <b>Etapa de geração de imagens pulada.</b> Sincronizando locução e ativos existentes de <code>{slug}</code>...")
+            await self.video_pipeline.generate_voiceover(slug)
+            await self.send_keyframe_summary(chat_id, slug)
+        elif data.startswith("regen_audio:"):
+            await self.tg.answer_callback_query(cq_id, "🎙️ Regerando áudio...")
+            slug = self._resolve_slug(data.split(":", 1)[1])
+            await self.handle_generate_narration(chat_id, slug)
+        elif data.startswith("kf_approve:"):
+            parts = data.split(":")
+            slug, bid = self._resolve_slug(parts[1]), parts[2]
+            await self.tg.answer_callback_query(cq_id, f"✅ {bid} aprovado! Gerando clipe MiniMax...")
+            await self.trigger_approve_and_animate(chat_id, slug, bid)
+        elif data.startswith("kf_reroll:"):
+            await self.tg.answer_callback_query(cq_id, "🎲 Regenerando fotograma...")
+            parts = data.split(":")
+            slug, bid = self._resolve_slug(parts[1]), parts[2]
+            self.taste_engine.record_feedback(slug, "visual", "negative", f"Reroll solicitado para {bid}", f"Reroll solicitado para {bid}")
+            await self.handle_reroll_keyframe(chat_id, slug, bid)
+        elif data.startswith("kf_versions:"):
+            await self.tg.answer_callback_query(cq_id, "⏮️ Abrindo histórico de versões...")
+            parts = data.split(":")
+            slug, bid = self._resolve_slug(parts[1]), parts[2]
+            await self.handle_show_keyframe_versions(chat_id, slug, bid)
+        elif data.startswith("kf_rollback:"):
+            parts = data.split(":")
+            slug, bid, v_num = self._resolve_slug(parts[1]), parts[2], int(parts[3])
+            await self.tg.answer_callback_query(cq_id, f"⏮️ Revertendo para v{v_num}...")
+            await self.handle_rollback_keyframe(chat_id, slug, bid, v_num)
+        elif data.startswith("kf_edit:"):
+            await self.tg.answer_callback_query(cq_id, "🎨 Carregando prompt atual...")
+            parts = data.split(":")
+            slug, bid = self._resolve_slug(parts[1]), parts[2]
+            self.active_project_slug = slug
+            self.editing_beat_id = bid
+            self.editing_base_prompt = self.video_pipeline.get_active_keyframe_prompt(slug, bid)
+            self.current_state = "EDIT_PROMPT"
+            prompt_preview = html.escape(self.editing_base_prompt or "(prompt não encontrado)")
+            await self.tg.send_message(
+                chat_id,
+                f"✏️ <b>Modificar Prompt de <code>{bid}</code></b>\n\n"
+                f"<b>Prompt atual carregado:</b>\n<pre>{prompt_preview}</pre>\n\n"
+                f"👉 <i>Envie o prompt completo editado OU apenas a instrução de alteração (ex: \"trocar fundo para azul escuro\", \"remover a figura humana\"):</i>"
+            )
+        elif data.startswith("start_video_render:"):
+            await self.tg.answer_callback_query(cq_id, "🎬 Renderizando vídeo...")
+            slug = self._resolve_slug(data.split(":", 1)[1])
+            await self.handle_render_video(chat_id, slug)
+        elif data.startswith("loc_render:"):
+            parts = data.split(":")
+            base_slug, mode = self._resolve_slug(parts[1]), parts[2]
+            await self.tg.answer_callback_query(cq_id, f"🌐 Iniciando versão {mode.upper()}...")
+            await self.handle_localize_and_render(chat_id, base_slug, mode)
+        elif data.startswith("approve_video:"):
+            await self.tg.answer_callback_query(cq_id, "🚀 Publicando no YouTube + Instagram...")
+            slug = self._resolve_slug(data.split(":", 1)[1])
+            await asyncio.gather(
+                self.handle_publish_youtube(chat_id, slug),
+                self.handle_publish_instagram(chat_id, slug),
+            )
+        elif data.startswith("approve_instagram:"):
+            await self.tg.answer_callback_query(cq_id, "📸 Publicando no Instagram...")
+            slug = self._resolve_slug(data.split(":", 1)[1])
+            await self.handle_publish_instagram(chat_id, slug)
+        elif data.startswith("modify_video:"):
+            await self.tg.answer_callback_query(cq_id, "📝 Ajustar edição...")
+            slug = self._resolve_slug(data.split(":", 1)[1])
+            self.active_project_slug = slug
+            self.current_state = "MODIFY_VIDEO"
+            await self.tg.send_message(chat_id, f"📝 Diga quais ajustes na edição você precisa em <code>{slug}</code>:")
+        elif data == "cmd:view_video":
+            await self.tg.answer_callback_query(cq_id, "🎬 Carregando vídeo...")
+            await self.handle_show_latest_video(chat_id)
+        elif data == "cmd:create_from_text":
+            await self.tg.answer_callback_query(cq_id, "💡 Criando tema...")
+            await self.handle_create_topic_from_text(chat_id)
+        else:
+            await self.tg.answer_callback_query(cq_id)
+
+        self.agent.save_session(self)
+
+    async def handle_show_keyframe_versions(self, chat_id: int, slug: str, bid: str):
+        v_data = self.video_pipeline.get_keyframe_versions(slug, bid)
+        versions = v_data.get("versions", [])
+        active_v = v_data.get("active_version", 1)
+        if not versions:
+            await self.tg.send_message(chat_id, f"ℹ️ Nenhuma versão anterior encontrada para {bid}.")
+            return
+
+        text = (
+            f"⏮️ <b>Histórico de Versões para {bid}</b>\n"
+            f"• Projeto: <code>{slug}</code>\n"
+            f"• Versão ativa atual: <b>v{active_v}</b>\n"
+            f"• Total de gerações salvas: {len(versions)}\n\n"
+            f"<i>Selecione uma versão abaixo para reverter o fotograma imediatamente:</i>"
+        )
+        buttons_row = []
+        for v in versions:
+            v_num = v.get("version", 1)
+            is_active = (v_num == active_v)
+            label = f"v{v_num} (Ativa)" if is_active else f"Restaurar v{v_num}"
+            buttons_row.append({"text": label, "callback_data": self._cb("kf_rollback", slug, bid, v_num)})
+
+        rows = [buttons_row[i:i+3] for i in range(0, len(buttons_row), 3)]
+        await self.tg.send_message(chat_id, text, reply_markup={"inline_keyboard": rows})
+
+    async def handle_rollback_keyframe(self, chat_id: int, slug: str, bid: str, version: int):
+        restored_path = self.video_pipeline.rollback_keyframe(slug, bid, version)
+        if restored_path and restored_path.exists():
+            caption = (
+                f"⏮️ <b>Rollback Concluído!</b>\n"
+                f"O fotograma de <b>{bid}</b> foi revertido para a versão <b>v{version}</b>.\n"
+                f"Esta versão agora está ativa para a renderização do vídeo."
+            )
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "✅ Manter / Aprovar", "callback_data": self._cb("kf_approve", slug, bid)},
+                        {"text": "⏮️ Outras Versões", "callback_data": self._cb("kf_versions", slug, bid)}
+                    ]
+                ]
+            }
+            await self.tg.send_photo(chat_id, restored_path, caption=caption, reply_markup=markup)
+            self.taste_engine.record_feedback(
+                slug=slug,
+                feedback_type="visual",
+                sentiment="positive",
+                raw_feedback=f"Rollback para v{version}",
+                rule_codified=f"Preferencia por versao anterior v{version} em {bid}"
+            )
+        else:
+            await self.tg.send_message(chat_id, f"❌ Erro ao reverter {bid} para a versão v{version}.")
+
+    async def handle_show_latest_video(self, chat_id: int):
+        slug = self.active_project_slug
+        if not slug and PROJECTS_DIR.exists():
+            candidates = sorted(
+                [p for p in PROJECTS_DIR.iterdir() if p.is_dir() and ((p / "renders" / "final_opt.mp4").exists() or (p / "renders" / "final.mp4").exists())],
+                key=lambda p: p.stat().st_mtime,
+                reverse=True
+            )
+            if candidates:
+                slug = candidates[0].name
+
+        if not slug:
+            await self.tg.send_message(chat_id, "⚠️ Nenhum vídeo renderizado encontrado ainda. Use /pautas para iniciar um projeto.")
+            return
+
+        project_dir = PROJECTS_DIR / slug
+        renders_dir = project_dir / "renders"
+        video_path = renders_dir / "final_opt.mp4"
+        if not video_path.exists():
+            video_path = renders_dir / "final.mp4"
+
+        if video_path.exists():
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": "🚀 Publicar YT + IG", "callback_data": self._cb("approve_video", slug)},
+                        {"text": "📸 Publicar Instagram", "callback_data": self._cb("approve_instagram", slug)},
+                    ],
+                    [
+                        {"text": "✏️ Solicitar Ajuste", "callback_data": self._cb("modify_video", slug)}
+                    ],
+                    [{"text": "📰 Ver Novas Pautas", "callback_data": "cmd:fetch_news"}]
+                ]
+            }
+            await self.tg.send_video(
+                chat_id,
+                video_path,
+                caption=f"🎬 <b>Vídeo Atual ({slug})</b>",
+                reply_markup=markup
+            )
+        else:
+            await self.tg.send_message(
+                chat_id,
+                f"ℹ️ Nenhum vídeo renderizado encontrado em <code>projects/{slug}/renders/</code>.",
+                reply_markup={"inline_keyboard": [[{"text": "📰 Ver Pautas", "callback_data": "cmd:fetch_news"}]]}
+            )
+
+    async def handle_custom_topic_text(self, chat_id: int, text: str):
+        self.pending_topic_text = text
+        await self.handle_create_topic_from_text(chat_id)
+
+    async def handle_create_topic_from_text(self, chat_id: int):
+        if not self.pending_topic_text:
+            await self.tg.send_message(chat_id, "ℹ️ Nenhum tema pendente. Envie um tema por texto ou use /pautas.")
+            return
+
+        text = self.pending_topic_text
+        self.pending_topic_text = None
+
+        raw_slug = re.sub(r"[^a-z0-9]+", "-", text[:28].lower()).strip("-") or f"sci-{abs(hash(text)) % 100000}"
+        slug = self._format_dated_slug(raw_slug)
+        custom_topic = {
+            "id": "custom",
+            "slug": slug,
+            "title": text[:60],
+            "summary": text,
+            "viral_stats": "Sugestão direta do usuário"
+        }
+        self.current_proposals["custom"] = custom_topic
+        self.active_topic = custom_topic
+        self.active_project_slug = slug
+        self.current_state = "STAGE_2_ANGLES"
+
+        await self.tg.send_message(
+            chat_id,
+            f"💡 <i>Tema confirmado:</i> <b>{text[:120]}</b>\n\nGerando 3 enfoques editoriais e motivos de viralização...",
+        )
+        try:
+            angles = await self.researcher.generate_angles(custom_topic)
+            self.current_angles = {a["id"]: a for a in angles}
+
+            reply_text = f"🎯 <b>Enfoques Editoriais:</b>\n\n"
+            buttons_row = []
+            for i, a in enumerate(angles, 1):
+                reply_text += f"<b>[{i}] {a['title']}</b>\n"
+                reply_text += f"📖 <b>Foco:</b> {a['focus']}\n"
+                reply_text += f"🚀 <b>Por que viraliza:</b> <i>{a['viral_why']}</i>\n\n"
+                buttons_row.append({"text": str(i), "callback_data": f"sel_angle:{a['id']}"})
+
+            reply_text += "👉 <i>Selecione o número do enfoque desejado:</i>"
+            await self.tg.send_message(chat_id, reply_text, reply_markup={"inline_keyboard": [buttons_row]})
+        except Exception as e:
+            logger.error(f"Erro ao gerar enfoques: {e}")
+            await self.tg.send_message(chat_id, f"❌ Erro ao gerar enfoques: {e}")
+
+    async def handle_text_message(self, message: Dict[str, Any]):
+        chat_id = message["chat"]["id"]
+        from_user = message["from"]["id"]
+        text = message.get("text", "").strip()
+
+        if not self.is_authorized(from_user):
+            logger.warning(f"Unauthorized message from user {from_user}")
+            return
+
+        clean_text = text.lower()
+        clean_text = re.sub(r"@\w+", "", clean_text).strip()
+
+        if clean_text in ["/start", "start", "/menu", "menu", "/ajuda", "ajuda", "/help", "help"]:
+            await self.handle_start(chat_id)
+            return
+
+        if clean_text in ["/restart", "restart", "/reset", "reset"]:
+            self.agent.reset_session(self)
+            await self.tg.send_message(
+                chat_id,
+                "🔄 <b>Bot e fila do agente reiniciados!</b>\n"
+                "• Estado redefinido para <code>IDLE</code>\n"
+                "• Histórico de conversa e cache de sessão limpos (economia de tokens)."
+            )
+            await self.handle_start(chat_id)
+            return
+
+        if clean_text in ["/pautas", "pautas", "/noticias", "noticias", "/news", "news", "pauta", "/pauta"]:
+            await self.handle_fetch_news(chat_id)
+            return
+
+        if clean_text in ["/status", "status", "/ping", "ping"]:
+            report = await self.build_status_report()
+            await self.tg.send_message(chat_id, report)
+            return
+
+        if clean_text in ["/video", "video", "/ultimo", "ultimo", "último", "/último"]:
+            await self.handle_show_latest_video(chat_id)
+            return
+
+        if clean_text.startswith("/rollback") or clean_text.startswith("rollback"):
+            parts = clean_text.split()
+            slug = self.active_project_slug
+            if not slug:
+                await self.tg.send_message(chat_id, "⚠️ Nenhum projeto ativo no momento. Inicie uma pauta com /pautas.")
+                return
+            if len(parts) >= 2:
+                raw_b = parts[1].replace("beat", "").replace("-", "")
+                bid = f"beat-{int(raw_b):02d}" if raw_b.isdigit() else parts[1]
+                target_v = int(parts[2].replace("v", "")) if len(parts) >= 3 and parts[2].replace("v", "").isdigit() else 1
+                await self.handle_rollback_keyframe(chat_id, slug, bid, target_v)
+            else:
+                await self.tg.send_message(chat_id, "ℹ️ <b>Uso:</b> <code>/rollback &lt;beat-01..05&gt; [versão]</code>\nExemplo: <code>/rollback 1 1</code> para voltar o beat-01 para a v1.")
+            return
+
+        if clean_text in ["/comfyui", "comfyui", "/comfy", "comfy"]:
+            running = await self.comfy.is_running()
+            status_text = "🟢 ComfyUI está <b>ONLINE</b>." if running else "🔴 ComfyUI está <b>OFFLINE</b>."
+            markup = None
+            if not running:
+                markup = {"inline_keyboard": [[{"text": "🚀 Ligar ComfyUI", "callback_data": "cmd:start_comfy"}]]}
+            await self.tg.send_message(chat_id, status_text, reply_markup=markup)
+            return
+
+        if self.current_state == "EDIT_PROMPT" and self.editing_beat_id and self.active_project_slug:
+            bid = self.editing_beat_id
+            slug = self.active_project_slug
+            base_prompt = self.editing_base_prompt or self.video_pipeline.get_active_keyframe_prompt(slug, bid)
+            self.current_state = "STAGE_5_KEYFRAMES"
+            self.editing_beat_id = None
+            self.editing_base_prompt = None
+
+            if len(text) > 180 or "full-bleed" in text.lower():
+                final_override = text
+            elif base_prompt:
+                await self.tg.send_message(chat_id, f"🧠 <i>Aplicando sua alteração sobre o prompt de <b>{bid}</b>...</i>")
+                final_override = await self.researcher.modify_flux_prompt(base_prompt, text)
+            else:
+                final_override = text
+
+            await self.handle_reroll_keyframe(chat_id, slug, bid, prompt_override=final_override)
+            return
+
+        if self.current_state == "MODIFY_VIDEO" and self.active_project_slug:
+            slug = self.active_project_slug
+            self.current_state = "IDLE"
+            self.taste_engine.record_feedback(
+                slug=slug,
+                feedback_type="editing",
+                sentiment="negative",
+                raw_feedback=text,
+                rule_codified=text
+            )
+            self.agent.save_session(self)
+            await self.tg.send_message(chat_id, f"⚙️ <i>Ajustes na edição de <code>{slug}</code> anotados e aprendidos pelo Taste Engine: \"{text}\".</i>")
+            return
+
+        # Natural-language requests are handled by the stateful Gemini Agent Brain
+        await self.agent.process_message(chat_id, text, bot=self)
+
+    async def run(self):
+        logger.info("Iniciando Bot Editorial Científico...")
+        me = await self.tg.get_me()
+        bot_username = me.get("username", "UnknownBot")
+        logger.info(f"Bot conectado como @{bot_username}. Usuário autorizado: {self.allowed_user_id}")
+
+        await self.register_commands()
+
+        if self.allowed_user_id and self.active_project_slug:
+            try:
+                resumed = await self.resume_missing_approved_clips(int(self.allowed_user_id), self.active_project_slug)
+                if resumed:
+                    logger.info(f"Resumed missing approved MiniMax clips on startup: {resumed}")
+            except Exception as resume_err:
+                logger.warning(f"Failed to resume missing approved clips on startup: {resume_err}")
+
+        offset = None
+        while True:
+            try:
+                updates = await self.tg.get_updates(offset=offset, timeout=20)
+                for u in updates:
+                    offset = u["update_id"] + 1
+
+                    try:
+                        if "callback_query" in u:
+                            await self.handle_callback_query(u["callback_query"])
+                        elif "message" in u:
+                            await self.handle_text_message(u["message"])
+                    except Exception as handler_err:
+                        logger.error(f"Error handling update {u.get('update_id')}: {handler_err}", exc_info=True)
+                        try:
+                            cid = None
+                            if "callback_query" in u:
+                                cid = u["callback_query"]["message"]["chat"]["id"]
+                            elif "message" in u:
+                                cid = u["message"]["chat"]["id"]
+                            if cid:
+                                await self.tg.send_message(cid, f"⚠️ Erro ao processar comando: <code>{handler_err}</code>")
+                        except Exception:
+                            pass
+
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"Error in polling loop: {e}")
+                await asyncio.sleep(3.0)
+
+        await self.tg.close()
+
+if __name__ == "__main__":
+    daemon = EditorialBotDaemon()
+    asyncio.run(daemon.run())
