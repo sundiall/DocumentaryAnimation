@@ -135,7 +135,7 @@ class TelegramClient:
         if reply_markup:
             payload["reply_markup"] = reply_markup
 
-        for attempt in range(2):
+        for attempt in range(4):
             try:
                 resp = await self.client.post(f"{self.base_url}/sendMessage", json=payload)
                 if resp.status_code == 200:
@@ -156,9 +156,9 @@ class TelegramClient:
                     logger.error(f"Failed sendMessage: {resp.status_code} - {resp.text}")
                 return None
             except (httpx.TimeoutException, httpx.TransportError) as e:
-                logger.warning(f"Transient error in send_message (attempt {attempt + 1}/2, {type(e).__name__}): {e!r}")
-                if attempt == 0:
-                    await asyncio.sleep(1.5)
+                logger.warning(f"Transient error in send_message (attempt {attempt + 1}/4, {type(e).__name__}): {e!r}")
+                if attempt < 3:
+                    await asyncio.sleep(1.5 * (2 ** attempt))
             except Exception as e:
                 logger.error(f"Exception in send_message ({type(e).__name__}): {e!r}")
                 return None
@@ -246,32 +246,51 @@ class TelegramClient:
         if reply_markup:
             data["reply_markup"] = json.dumps(reply_markup)
 
-        for attempt in range(2):
+        for attempt in range(3):
             try:
                 with open(photo_path, "rb") as f:
                     files = {"photo": (photo_path.name, f, "image/png")}
                     resp = await self.client.post(f"{self.base_url}/sendPhoto", data=data, files=files, timeout=60.0)
                     if resp.status_code == 200:
-                        return resp.json().get("result")
+                        body = resp.json()
+                        if body.get("ok"):
+                            return body.get("result")
+                        logger.error(f"sendPhoto returned 200 with ok=false: {resp.text}")
+                        return None
+                    if resp.status_code == 429:
+                        retry_after = 2.0
+                        try:
+                            retry_after = float(resp.json().get("parameters", {}).get("retry_after", 2.0))
+                        except Exception:
+                            pass
+                        wait_s = max(1.0, min(retry_after, 15.0))
+                        logger.warning(f"sendPhoto rate-limited (429); retrying in {wait_s}s (attempt {attempt + 1}/3)")
+                        await asyncio.sleep(wait_s)
+                        continue
+                    if resp.status_code >= 500 and attempt < 2:
+                        wait_s = 1.5 * (attempt + 1)
+                        logger.warning(f"sendPhoto server error {resp.status_code}; retrying in {wait_s}s (attempt {attempt + 1}/3)")
+                        await asyncio.sleep(wait_s)
+                        continue
                     if resp.status_code == 400 and "BUTTON_DATA_INVALID" in resp.text and "reply_markup" in data:
                         logger.warning("sendPhoto hit BUTTON_DATA_INVALID; retrying without reply_markup.")
                         data.pop("reply_markup", None)
                         f.seek(0)
                         resp_retry = await self.client.post(f"{self.base_url}/sendPhoto", data=data, files=files, timeout=60.0)
-                        if resp_retry.status_code == 200:
+                        if resp_retry.status_code == 200 and resp_retry.json().get("ok"):
                             return resp_retry.json().get("result")
                     elif resp.status_code == 400 and parse_mode:
                         data.pop("parse_mode", None)
                         f.seek(0)
                         resp_retry = await self.client.post(f"{self.base_url}/sendPhoto", data=data, files=files, timeout=60.0)
-                        if resp_retry.status_code == 200:
+                        if resp_retry.status_code == 200 and resp_retry.json().get("ok"):
                             return resp_retry.json().get("result")
                     logger.error(f"sendPhoto failed: {resp.status_code} - {resp.text}")
                     return None
             except (httpx.TimeoutException, httpx.TransportError) as e:
-                logger.warning(f"Transient error in send_photo (attempt {attempt + 1}/2, {type(e).__name__}): {e!r}")
-                if attempt == 0:
-                    await asyncio.sleep(1.5)
+                logger.warning(f"Transient error in send_photo (attempt {attempt + 1}/3, {type(e).__name__}): {e!r}")
+                if attempt < 2:
+                    await asyncio.sleep(1.5 * (attempt + 1))
             except Exception as e:
                 logger.error(f"Exception in send_photo ({type(e).__name__}): {e!r}")
                 return None

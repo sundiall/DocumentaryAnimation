@@ -66,7 +66,7 @@ Never cram all typography into a tiny card at the bottom while leaving the upper
 2. **Upper-Middle Zone (y: 320px – 850px)**:
    - Key Technical Pills / Concept Chips: Staggered animated chips (`font: 28px – 34px`) spaced vertically with generous breathing room (`gap: 14px – 20px`), allowing key takeaway points to be read effortlessly.
 3. **Lower Zone (bottom: 240px – 260px)**:
-   - **Phrased Sentence Subtitles**: Dynamic, sentence-level subtitles displayed phrase-by-phrase rather than in a single giant block. Elevated into the lower tier (`bottom: 240px – 260px`) to clear native social media platform UI/captions (Reels/TikTok/Shorts bottom overlay) while staying well below central artwork, diagrams, or illustrations.
+   - **Phrased Sentence Subtitles (Max 2 Lines)**: Dynamic, phrase-level subtitles displayed in short chunks capped at a **maximum of 2 lines (`<= 68 characters` per segment, `WebkitLineClamp: 2`)** rather than large text blocks, so they never cover lower artwork and are easy to read. Elevated into the lower tier (`bottom: 240px – 260px`) to clear native social media platform UI/captions (Reels/TikTok/Shorts bottom overlay) while staying well below central artwork, diagrams, or illustrations.
    - **Zero Quotation Marks**: Never wrap subtitles in quotation marks (`"` or `“`). Render text directly for clean readability.
    - **Canonical Orthography on Screen**: Always render institutional names and medical acronyms in their standard written spelling (e.g., `Hospital A.C.Camargo`), reserving phonetic spelling overrides exclusively for the background TTS audio generator.
 4. **Footer Source Bar (Bottom of Active Beats)**:

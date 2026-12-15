@@ -43,6 +43,7 @@ non_diegetic_music: N/A
 ### Syntax Rules:
 1. **Reference Declaration:** Opening line must explicitly declare `<Picture 1>` from `[Shot 1]`.
 2. **Shot Timeline:** `[Shot 1]` starts at `0.00s` without timestamp prefix. Cuts require explicit timestamps (e.g. `[Shot 2] At 00:03.500...`).
+3. **Didactic 1-Action + 5W Plain-Language Rule:** Regardless of visual style, animate only the **single most important action** of the beat, simplifying the narrative into a clear visual. Describe that action with the applicable **Who, What, How, When, Where** questions using **specific, common/everyday language** (avoiding abstract metaphors or technical jargon) so MiniMax-H3 interprets the motion accurately.
 3. **Silent Mode Mandate:** For silent animations or tactile Remotion underlays:
    - `overall_soundscape: N/A`
    - `non_diegetic_music: N/A`

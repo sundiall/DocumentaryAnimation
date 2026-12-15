@@ -42,9 +42,10 @@ FLUX.1 is a **flow matching** architecture. Unlike legacy Stable Diffusion model
 #### Detailed Slot Breakdown:
 1. **Tactile Art Direction**:
    `"A tactile editorial paper collage and Precisionist scientific illustration..."`
-2. **Scientific Subject, Didactic Context & Action**:
-   `"depicting {recognizable real-world objects, actors, and physical mechanism showing the exact context of the beat's narration, e.g. a silicon semiconductor wafer undergoing laser lithography, emitting calibrated light pulses}..."`
-   - **Didactic & Geometric Translation Rule**: Every keyframe MUST be **figurative and didactic**—showing recognizable objects, mechanisms, and spatial relationships that convey the beat's context (never pure abstract art). Because image/video VAEs do not understand proper nouns or technical jargon (e.g., *NIST, FIPS, quantum, AI, cryptographic*), always translate those concepts into **plain geometric and physical visual terms** (shapes, intersecting lines, spheres, locks, cables, waves, buildings).
+2. **Scientific Subject, Didactic Context & Action (1-Action + 5W Plain-Language Rule)**:
+   `"depicting {one clear, simplified didactic visual showing the single most important action of the beat, described with Who, What, How, When, Where in specific, common everyday words}..."`
+   - **Universal Didactic Simplification (All Styles)**: Regardless of visual style, ALWAYS simplify the beat's narration into one concrete, immediately understandable visual.
+   - **Single Action + 5W Method**: For every beat: (1) identify the **single most important action**; (2) describe it using the applicable questions (**Who, What, How, When, Where?**); (3) use **specific, common/everyday language** (e.g., *"a doctor holding a magnifying glass over a heart X-ray on a hospital desk"*) so image/video models interpret it accurately—avoid technical jargon, proper nouns, acronyms, or convoluted geometric metaphors.
    - **Zero Unprompted Regional Contamination**: Never inject region-specific architecture, landmarks, or cultural motifs (e.g., *Nordeste brasileiro*, *cobogós*) unless the beat's story explicitly takes place in that region.
 3. **Geometric & Kinetic Elements**:
    `"framed by clean Constructivist diagonal axes, figurative and didactic Bauhaus geometry depicting recognizable real-world elements, and kinetic trajectory vectors with crisp scissor-cut edges..."`

@@ -11,6 +11,7 @@ from google import genai
 from google.genai import types
 
 from .config import GEMINI_MODEL, PROJECTS_DIR, ROOT_DIR
+from .prompt_reviewer import PromptDidacticReviewer
 from .telegram_client import make_callback_data
 
 logger = logging.getLogger("researcher")
@@ -33,6 +34,26 @@ def ensure_dated_slug(raw_slug: str) -> str:
         prefix = datetime.date.today().strftime("%y%m%d")
         clean = f"{prefix}_{clean}"
     return f"{clean}{loc_suffix}"
+
+
+def _build_beat_telegram_messages(
+    header_text: str,
+    beat_blocks: List[str],
+    footer_q: str,
+    max_len: int = 3800,
+) -> List[str]:
+    """Returns a single message if <= max_len, else splits cleanly with one beat per message."""
+    combined = header_text + "\n\n".join(beat_blocks) + footer_q
+    if len(combined) <= max_len:
+        return [combined]
+    messages: List[str] = [header_text.strip()] if header_text.strip() else []
+    messages.extend(beat_blocks)
+    if footer_q.strip():
+        if messages and len(messages[-1] + footer_q) <= max_len:
+            messages[-1] += footer_q
+        else:
+            messages.append(footer_q.strip())
+    return messages
 
 
 def ensure_project_gitignored(slug: str, gitignore_path: Path = None):
@@ -80,6 +101,7 @@ class EditorialResearcher:
         if not self.api_key:
             raise ValueError("GEMINI_API_KEY não configurada no ambiente.")
         self.gemini_client = genai.Client(api_key=self.api_key)
+        self.prompt_reviewer = PromptDidacticReviewer(self.gemini_client)
 
     async def generate_angles(self, topic: Dict[str, Any]) -> List[Dict[str, Any]]:
         """
@@ -114,35 +136,69 @@ Retorne ÚNICAMENTE o JSON."""
         angles = json.loads(res.text)
         return angles[:3]
 
-    async def generate_visual_options(self, topic: Dict[str, Any], angle: Dict[str, Any]) -> List[Dict[str, Any]]:
+    async def generate_visual_options(
+        self,
+        topic: Dict[str, Any],
+        angle: Dict[str, Any],
+        beats_brief: Optional[List[Dict[str, Any]]] = None,
+        general_only: bool = True,
+    ) -> List[Dict[str, Any]]:
         """
-        Fase 3: Sugere 3 opções de visual e direção de arte para o vídeo explicativo.
-        Usa o antialgorithm seed para evitar escolhas genéricas/médias.
+        Fase 3: Sugere 3 opções de direção visual geral para o vídeo explicativo.
+        Quando general_only=True (padrão do novo fluxo), retorna APENAS as direções visuais
+        gerais (sem detalhamento beat a beat), mantendo originalidade e vínculo literal com a realidade.
         """
         visual_seed = roll_antialgorithm_visual_seed()
         seed_block = f"\nSemente Antialgorithm (use como ponto de partida fora do óbvio, adaptada ao tema):\n{visual_seed}\n" if visual_seed else ""
+        beats_context = ""
+        if beats_brief and not general_only:
+            beats_context = f"\nRoteiro atual dos 5 beats (mantenha 100% fiel à narração de cada beat):\n{json.dumps(beats_brief, ensure_ascii=False, indent=2)}\n"
 
-        prompt = f"""Você é o Diretor de Arte de Animação de um estúdio de vídeos explicativos científicos.
+        if general_only:
+            prompt = f"""Você é o Diretor de Arte de Animação de um estúdio de vídeos explicativos.
 Tema: "{topic['title']}"
 Enfoque Editorial Selecionado: "{angle.get('title')}: {angle.get('focus')}"
 {seed_block}
-Regras Antialgorithm:
-- Identifique mentalmente o visual mais óbvio/clichê para este tema (ex: fundo bege genérico, cérebro brilhante, globo azul) e EVITE-O.
-- PROIBIDO ARTE PURAMENTE ABSTRATA: Todas as opções DEVEM ser **didáticas, figurativas e narrativas**, mostrando objetos reais reconhecíveis, mecanismos físicos e ações claras que ilustrem o funcionamento do tema (nunca apenas formas geométricas abstratas ou símbolos vagos).
-- ZERO CONTAMINAÇÃO REGIONAL: NUNCA injete elementos arquitetônicos ou geográficos regionais (ex: Nordeste brasileiro, cobogós, sertão, etc.) se o tema da notícia não ocorrer especificamente nessa região.
-- Escolha uma paleta ligada ao objeto real do tema (ex: azul ciano de laboratório, grafite industrial, amarelo cádmio, carmesim).
-- LEMBRETE: Números, gráficos de dados e textos são animados via código no Remotion — os fotogramas de IA devem ser 100% visuais, sem texto nem números.
+Regras Obrigatórias (Originalidade + Fidelidade Didática + Zero Metáforas):
+- Identifique mentalmente o visual mais óbvio/clichê para este tema (ex: fundo bege genérico, cérebro brilhante, globo azul, tabuleiro de xadrez) e EVITE-O.
+- Estilos surrealistas e distópicos são FOMENTADOS e PERMITIDOS (na iluminação, escala, atmosfera e estética), DESDE QUE o estilo trate de objetos e ações reais da notícia — nunca metáforas abstratas.
+- ZERO CONTAMINAÇÃO REGIONAL: NUNCA injete elementos arquitetônicos ou geográficos regionais se o tema da notícia não ocorrer especificamente nessa região.
+- Escolha paletas e texturas táteis ligadas ao universo real do tema.
+- Nesta etapa, proponha APENAS as **3 direções visuais gerais** (NÃO crie cenas beat a beat ainda).
 
 Sua tarefa:
-Proponha 3 opções visuais distintas e concretas para ilustrar esse tema em formato vertical 9:16 seguindo a identidade visual Sundiall (síntese de Construtivismo, Precisionismo e Bauhaus figurativo e didático com elementos reconhecíveis):
-1. Opção 1: Direção baseada na semente antialgorithm (enquadramento inesperado, contraste tátil específico do tema dentro da estética Construtivista/Bauhaus figurativo).
-2. Opção 2: Diagrama Construtivista em Corte Técnico (eixos diagonais dinâmicos, camadas de maquinário ou microestruturas recortadas com sombras táteis).
-3. Opção 3: Composição Bauhaus Figurativa & Didática (objetos e mecanismos reais reconhecíveis construídos com formas primárias limpas, equilíbrio assimétrico funcional e clareza técnica).
+Proponha 3 direções visuais gerais distintas e originais em formato vertical 9:16:
+1. Opção 1: Direção inspirada na semente antialgorithm (enquadramento inesperado e tátil adaptado ao tema).
+2. Opção 2: Estética Surrealista ou Distópica Realista (atmosfera marcante aplicada a objetos e cenários reais da notícia, sem abstrações).
+3. Opção 3: Ilustração Editorial / Colagem Tátil ou Diagrama Físico (objetos e pessoas reais reconhecíveis, alta legibilidade).
 
 Retorne ESTRITAMENTE em PORTUGUÊS (Brasil) um JSON array com 3 objetos:
 - "id": "visual_1", "visual_2", "visual_3"
-- "title": Nome do estilo visual
-- "description": Descrição precisa dos elementos visuais e recortes de papel (sem texto ou números nas imagens)
+- "title": Nome curto e marcante da direção visual
+- "aesthetic": Descrição clara do estilo visual, iluminação, materiais táteis e atmosfera (2 frases)
+- "palette": Paleta de cores principal (3-4 cores reais ligadas ao tema)
+- "description": Resumo completo da direção visual geral (estética + paleta + abordagem de câmera), SEM listar beats individuais
+
+Retorne ÚNICAMENTE o JSON."""
+        else:
+            prompt = f"""Você é o Diretor de Arte de Animação de um estúdio de vídeos explicativos científicos.
+Tema: "{topic['title']}"
+Enfoque Editorial Selecionado: "{angle.get('title')}: {angle.get('focus')}"
+{seed_block}{beats_context}
+Regras Obrigatórias (Didática + 5W + Antialgorithm):
+- Identifique mentalmente o visual mais óbvio/clichê para este tema (ex: fundo bege genérico, cérebro brilhante, globo azul) e EVITE-O.
+- SEMPRE DIDÁTICO E SIMPLIFICADO: para CADA beat (Beat 1 a Beat 5), identifique **UMA única ação principal** e descreva-a respondendo às perguntas que melhor se aplicam (**Quem, O quê, Como, Quando, Onde?**) usando **linguagem específica, porém comum e cotidiana** (sem metáforas, sem jargão técnico e sem texto/números).
+- ZERO CONTAMINAÇÃO REGIONAL: NUNCA injete elementos arquitetônicos ou geográficos regionais se o tema da notícia não ocorrer especificamente nessa região.
+
+Retorne ESTRITAMENTE em PORTUGUÊS (Brasil) um JSON array com 3 objetos:
+- "id": "visual_1", "visual_2", "visual_3"
+- "title": Nome curto do estilo visual
+- "aesthetic": Descrição breve do estilo, materiais táteis e paleta de cores (1-2 frases)
+- "beats_preview": Lista com exatamente 5 objetos (um por beat, de Beat 1 a Beat 5):
+  - "beat": "Beat 1" .. "Beat 5"
+  - "action": A única ação principal deste beat em 1 frase curta
+  - "scene": Descrição simples e didática respondendo Quem, O quê, Como, Quando, Onde em linguagem comum (sem texto/números)
+- "description": Resumo completo combinando estética + os 5 beats
 
 Retorne ÚNICAMENTE o JSON."""
 
@@ -164,17 +220,25 @@ Retorne ÚNICAMENTE o JSON."""
         slug: str,
         topic: Dict[str, Any],
         angle: Dict[str, Any],
-        visual: Dict[str, Any],
+        visual: Optional[Dict[str, Any]] = None,
         custom_notes: str = ""
     ) -> Dict[str, Any]:
         """
-        Fase 4: Gera o roteiro de 5 beats em Português com base no tema, enfoque e visual escolhidos.
+        Gera o roteiro fixo de 5 beats em Português com base no tema e enfoque escolhidos
+        (com direção visual opcional; quando None, prepara o roteiro antes das propostas visuais).
         Duração Total Estrita: 61 segundos exatos (Regra do minuto exato + 1s).
         """
+        visual_line = (
+            f'Direção Visual Escolhida: "{visual.get("title")}: {visual.get("description")}"'
+            if visual
+            else "Direção Visual: Ainda será escolhida na próxima etapa; foque 100% na história, dados, narração e em uma cena didática neutra por beat."
+        )
+        source_link = (topic.get("source_link") or topic.get("link") or "").strip()
+        source_hint = f'\nLink original da notícia (INCLUA em "sources"): {source_link}' if source_link else ""
         prompt = f"""Você é o Roteirista Chefe de um vídeo explicativo em formato vertical (9:16).
 Tema: "{topic['title']}"
-Enfoque Editorial: "{angle.get('title')}: {angle.get('focus')}"
-Direção Visual Escolhida: "{visual.get('title')}: {visual.get('description')}"
+Enfoque Editorial: "{angle.get('title')}: {angle.get('focus')}"{source_hint}
+{visual_line}
 Observações do Usuário: "{custom_notes}"
 
 Gere um roteiro de 5 beats com duração total de exatamente 61 segundos (ex: 6s, 14s, 18s, 14s, 9s = 61s).
@@ -196,14 +260,14 @@ Para cada beat, defina:
 - "pills": array com 3 pílulas técnicas curtas com emoji (podem conter números/porcentagens/estatísticas — renderizadas via código no Remotion)
 - "bg_color": Cor hexadecimal harmoniosa com a direção visual (evite bege/creme padrão se o tema pedir outra cor)
 - "narration": Texto da locução em português brasileiro natural (PODE e DEVE conter números, datas e dados reais da notícia)
-- "scene_description": Descrição PURAMENTE VISUAL em inglês dos recortes de papel do fotograma inicial. REGRAS CRÍTICAS: (1) DEVE ser **didática e contextualizada**, mostrando objetos/atores reconhecíveis e relações geométricas claras que representem o contexto real deste beat (evite abstração pura sem significado); (2) **TRADUÇÃO GEOMÉTRICA (ZERO JARGÃO / NOMES PRÓPRIOS)**: o VAE dos modelos de imagem/vídeo não reconhece siglas, nomes próprios ou termos técnicos (ex: nunca escreva "NIST", "FIPS", "quantum", "AI neural", "cryptographic") — traduza tudo para formas geométricas, objetos físicos e mecanismos visuais concretos; (3) ZERO referências regionais não relacionadas ao tema (ex: nunca mencionar Nordeste/cobogós se o beat não for sobre o Nordeste); (4) PROIBIDO incluir qualquer texto, palavras, letras, números, dígitos, porcentagens, datas, rótulos ou gráficos de barras/linhas com números — todo número, texto e gráfica animada será renderizado por código no Remotion!
-- "minimax_prompt": Prompt de animação em inglês para o MiniMax-H3-Tiny (~5 segundos) que **contextualize e anime geometricamente a ação principal deste beat** partindo de <Picture 1>. Descreva de forma visual e geométrica o que se move na cena (formas, linhas, feixes, cabos, chaves, ondas, travas), **SEM usar nomes próprios nem jargão técnico** que o VAE não reconheça, mantendo a composição de <Picture 1> ancorada, SEM morphing caótico e SEM texto, números ou gráficas. Formato obrigatório: "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\\n\\nintegrated_multimodal_description: [Shot 1] <descrição visual e geométrica da ação do beat em 9:16 partindo de <Picture 1>, sem jargão técnico, texto, números ou gráficas>\\noverall_soundscape: N/A\\nnon_diegetic_music: N/A"
+- "scene_description": Descrição PURAMENTE VISUAL em inglês da cena inicial, **sempre didática e simplificada** (independente do estilo visual escolhido). MÉTODO OBRIGATÓRIO POR BEAT: (1) **Identifique a ação mais importante** deste beat (apenas UMA ação central clara, nunca múltiplas máquinas ou cenas competindo); (2) **Descreva essa ação respondendo às perguntas que melhor se aplicam: Quem, O quê, Como, Quando, Onde?** (ex: quem age, o que faz, como faz, em que momento/sequência e onde acontece); (3) **Use linguagem específica, porém comum e cotidiana** (palavras simples e concretas que os modelos de imagem/vídeo interpretem com precisão, como "a doctor holding a magnifying glass over a heart X-ray on a hospital desk", evitando jargão técnico, siglas, nomes próprios ou metáforas abstratas); (4) ZERO referências regionais não relacionadas ao tema; (5) PROIBIDO incluir qualquer texto, palavras, letras, números, dígitos, porcentagens, datas, rótulos ou gráficos com números — todo número, texto e gráfica animada será renderizado por código no Remotion!
+- "minimax_prompt": Prompt de animação em inglês para o MiniMax-H3-Tiny (~5 segundos) que **anime de forma simples e didática apenas a ação mais importante deste beat** partindo de <Picture 1>, descrevendo **Quem, O quê, Como, Quando e Onde** com **linguagem específica e comum** (objetos e movimentos cotidianos e claros), mantendo a composição de <Picture 1> ancorada, SEM morphing caótico e SEM texto, números, jargão técnico ou gráficas. Formato obrigatório: "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\\n\\nintegrated_multimodal_description: [Shot 1] <descrição simples, didática e em linguagem comum da ação principal em 9:16 partindo de <Picture 1>, respondendo quem/o quê/como/quando/onde, sem texto, números ou jargão>\\noverall_soundscape: N/A\\nnon_diegetic_music: N/A"
 - "camera_move": Movimento de câmera ("zoom_in_slow", "pan_right", "pan_up", "zoom_out_slow", "stationary_breathing")
 - "motion_type": Tipo de animação
 
 Também inclua na raiz do JSON:
-- "sources": array de 3 a 5 fontes institucionais reais e verificadas relevantes para este tema (ex: ["🏛️ Instituição — dominio.org"])
-- "footer": string curta com apenas os nomes das instituições separadas por " • " (ex: "FONTES: INST A • INST B • INST C")
+- "sources": array de 2 a 5 fontes reais com URLs ESPECÍFICAS completas de artigos, estudos ou comunicados (`https://...` com caminho completo do artigo, NUNCA homepages genéricas como `dominio.org` ou `https://www.site.com/`). Se houver link original da notícia acima, inclua-o obrigatoriamente (ex: ["📰 Fonte — https://exemplo.com/noticia-especifica"]).
+- "footer": string curta com apenas os nomes das instituições/veículos separadas por " • " (ex: "FONTES: INST A • INST B • INST C")
 
 Retorne ÚNICAMENTE um JSON:
 {{
@@ -233,6 +297,9 @@ Retorne ÚNICAMENTE um JSON:
         diff = 61.0 - total_dur
         beats[-1]["duration_est_sec"] = round(beats[-1]["duration_est_sec"] + diff, 1)
 
+        if visual:
+            beats = await self.prompt_reviewer.review_beats_visuals(topic["title"], visual, beats)
+
         slug = ensure_dated_slug(slug)
         project_dir = PROJECTS_DIR / slug
         for sub in ["assets", "keyframes", "audio", "clips", "renders"]:
@@ -241,9 +308,14 @@ Retorne ÚNICAMENTE um JSON:
 
         voice_id = "pt-BR-AntonioNeural"
 
+        raw_sources = list(data.get("sources") or [])
+        if source_link and not any(source_link in str(s) for s in raw_sources):
+            raw_sources.insert(0, f"📰 Notícia original — {source_link}")
+
         beat_data = {
             "project": slug,
             "title": topic["title"],
+            "source_url": source_link,
             "aspect_ratio": "9:16",
             "theme": "scientific-explainer",
             "narrative_arc": "mechanism_explainer",
@@ -260,7 +332,7 @@ Retorne ÚNICAMENTE um JSON:
                 "Crisp scissor-cut paper edges, scotch tape corners, subtle print dots, clear schematics, "
                 "real paper drop shadows. High readability, NO plastic 3D/CGI, authentic tactile paper textures."
             ),
-            "sources": data.get("sources", []),
+            "sources": raw_sources,
             "footer": data.get("footer", ""),
             "beats": beats
         }
@@ -270,6 +342,9 @@ Retorne ÚNICAMENTE um JSON:
         with open(beats_path, "w", encoding="utf-8") as f:
             json.dump(beat_data, f, indent=2, ensure_ascii=False)
 
+        visual_md_label = f"{visual.get('title')} ({visual.get('description')})" if visual else "A definir (3 propostas a seguir)"
+        visual_tg_line = f"🎨 <b>Visual:</b> {visual.get('title')}\n" if visual else ""
+
         # Write script.md
         script_md = f"""# {topic['title']}
 
@@ -278,7 +353,7 @@ Retorne ÚNICAMENTE um JSON:
 **Duração Total:** 61s (Regra de minuto exato + 1s de margem)  
 **Voz TTS:** `{voice_id}`  
 **Enfoque Escolhido:** {angle.get('title')} ({angle.get('focus')})  
-**Direção Visual:** {visual.get('title')} ({visual.get('description')})  
+**Direção Visual:** {visual_md_label}  
 
 ---
 
@@ -297,7 +372,7 @@ Retorne ÚNICAMENTE um JSON:
             f"🎬 <b>Roteiro Estruturado (61s Exatos)</b>\n\n"
             f"📌 <b>Tema:</b> {topic['title']}\n"
             f"🎯 <b>Enfoque:</b> {angle.get('title')}\n"
-            f"🎨 <b>Visual:</b> {visual.get('title')}\n"
+            f"{visual_tg_line}"
             f"🗣️ <b>Voz:</b> <code>{voice_id}</code>\n\n"
             f"<b>Roteiro Completo ({len(beats)} Beats):</b>\n\n"
         )
@@ -308,38 +383,163 @@ Retorne ÚNICAMENTE um JSON:
                 f"{idx_b}️⃣ <b>{b['title']}{tag_str}</b> ({b.get('duration_est_sec', 0)}s)\n"
                 f"<i>\"{b['narration']}\"</i>"
             )
-        footer_q = "\n\nPodemos iniciar a geração dos fotogramas no ComfyUI local para sua revisão individual?"
+        footer_q = (
+            "\n\nPodemos iniciar a geração dos fotogramas no ComfyUI local para sua revisão individual?"
+            if visual
+            else "\n\nRevise o roteiro acima. Ao clicar em <b>✅ Aprovar Roteiro</b>, gerarei a narração em áudio em paralelo com as 3 direções visuais gerais."
+        )
 
-        # Split cleanly into <=3800-char messages so nothing is ever truncated by Telegram's 4096 limit
-        telegram_messages: List[str] = []
-        current_msg = header_text
-        for block in beat_blocks:
-            candidate = f"{current_msg}\n\n{block}" if current_msg != header_text else f"{current_msg}{block}"
-            if len(candidate) > 3800:
-                telegram_messages.append(current_msg)
-                current_msg = block
-            else:
-                current_msg = candidate
-        if len(current_msg + footer_q) > 4000:
-            telegram_messages.append(current_msg)
-            telegram_messages.append(footer_q.strip())
-        else:
-            telegram_messages.append(current_msg + footer_q)
+        # Split cleanly: 1 message if <=3800 chars, otherwise header + 1 beat per message
+        telegram_messages = _build_beat_telegram_messages(header_text, beat_blocks, footer_q)
 
         summary_text = "\n\n".join(telegram_messages)
 
-        markup = {
-            "inline_keyboard": [
-                [
-                    {"text": "✅ Gerar Fotogramas no ComfyUI", "callback_data": make_callback_data("approve_script", slug)},
-                    {"text": "✏️ Ajustar Roteiro", "callback_data": make_callback_data("modify_script", slug)}
+        markup = (
+            {
+                "inline_keyboard": [
+                    [
+                        {"text": "✅ Gerar Fotogramas no ComfyUI", "callback_data": make_callback_data("approve_script", slug)},
+                        {"text": "✏️ Ajustar Roteiro", "callback_data": make_callback_data("modify_script", slug)}
+                    ]
                 ]
-            ]
-        }
+            }
+            if visual
+            else {
+                "inline_keyboard": [
+                    [
+                        {"text": "✅ Aprovar Roteiro", "callback_data": make_callback_data("approve_script_only", slug)},
+                        {"text": "✏️ Ajustar Roteiro", "callback_data": make_callback_data("modify_script", slug)}
+                    ]
+                ]
+            }
+        )
 
         return {
             "project_dir": project_dir,
             "telegram_summary": summary_text,
+            "telegram_messages": telegram_messages,
+            "markup": markup,
+            "beats": beats
+        }
+
+    async def update_visuals_keeping_script(
+        self,
+        slug: str,
+        topic: Dict[str, Any],
+        angle: Dict[str, Any],
+        visual: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Updates only scene_description and minimax_prompt in beats.json while preserving the spoken script."""
+        project_dir = PROJECTS_DIR / slug
+        beats_path = project_dir / "beats.json"
+        with open(beats_path, "r", encoding="utf-8") as f:
+            beat_data = json.load(f)
+
+        beats = beat_data.get("beats", [])
+        beats_brief = [
+            {
+                "id": b.get("id"),
+                "title": b.get("title"),
+                "duration_est_sec": b.get("duration_est_sec", 5.0),
+                "anim_target_sec": 6 if float(b.get("duration_est_sec", 5.0)) > 5.0 else 5,
+                "narration": b.get("narration"),
+            }
+            for b in beats
+        ]
+
+        preview_block = ""
+        if visual.get("beats_preview"):
+            preview_block = f"\nPlano visual por beat aprovado pelo usuário:\n{json.dumps(visual['beats_preview'], ensure_ascii=False, indent=2)}\n"
+
+        prompt = f"""Você é o Diretor de Arte de Animação de um estúdio científico.
+MANTENHA 100% INTACTO o roteiro/narração abaixo. Sua tarefa é gerar os visuais beat a beat (`visual_explanation_pt`, `animation_summary`, `scene_description` e `minimax_prompt`) para a direção visual escolhida:
+
+Direção Visual Escolhida: "{visual.get('title')}: {visual.get('aesthetic') or visual.get('description')}"
+{preview_block}
+Beats existentes:
+{json.dumps(beats_brief, ensure_ascii=False, indent=2)}
+
+REGRAS OBRIGATÓRIAS POR BEAT:
+- **Entendimento didático da notícia, ZERO metáforas e ZERO exageros**: estilos surrealistas e distópicos são bem-vindos na estética e iluminação, MAS as cenas devem mostrar os objetos reais e as ações físicas reais da narrativa (nunca representações simbólicas ou abstrações).
+- **Simplificações são permitidas** desde que mantenham vínculo direto com a realidade.
+- Identifique a **única ação mais importante** do beat, descreva-a respondendo **Quem, O quê, Como, Quando, Onde** e use **linguagem específica, porém comum e cotidiana** (sem jargão técnico nem texto/números na imagem).
+- Para cada beat, retorne:
+  - "id": mesmo id ("beat-01" .. "beat-05")
+  - "visual_explanation_pt": explicação clara e didática em PT-BR (1-2 frases) do que será mostrado no fotograma (objetos e ações reais da notícia, sem metáforas)
+  - "animation_summary": breve descrição em PT-BR (1 frase curta) da animação proposta para esse fotograma (duração `anim_target_sec`s)
+  - "scene_description": descrição puramente visual em inglês da cena inicial (9:16, sem texto/números).
+  - "minimax_prompt": prompt MiniMax-H3-Tiny em inglês (duração `anim_target_sec`s) no formato:
+    "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\\n\\nintegrated_multimodal_description: [Shot 1] <descrição simples e didática da ação em 9:16 partindo de <Picture 1>, sem texto ou números>\\noverall_soundscape: N/A\\nnon_diegetic_music: N/A"
+
+Retorne ÚNICAMENTE um JSON array com os {len(beats)} objetos."""
+
+        loop = asyncio.get_running_loop()
+        res = await loop.run_in_executor(
+            None,
+            lambda: self.gemini_client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=prompt,
+                config=types.GenerateContentConfig(response_mime_type="application/json")
+            )
+        )
+        updates = {u["id"]: u for u in json.loads(res.text) if u.get("id")}
+        for b in beats:
+            upd = updates.get(b.get("id"))
+            if upd:
+                b["visual_explanation_pt"] = upd.get("visual_explanation_pt", b.get("visual_explanation_pt", ""))
+                b["animation_summary"] = upd.get("animation_summary", b.get("animation_summary", ""))
+                b["scene_description"] = upd.get("scene_description", b.get("scene_description", ""))
+                b["minimax_prompt"] = upd.get("minimax_prompt", b.get("minimax_prompt", ""))
+
+        beats = await self.prompt_reviewer.review_beats_visuals(topic["title"], visual, beats)
+        beat_data["beats"] = beats
+        if visual.get("aesthetic") or visual.get("description"):
+            beat_data["visual_direction"] = {
+                "title": visual.get("title", ""),
+                "aesthetic": visual.get("aesthetic") or visual.get("description", ""),
+            }
+
+        with open(beats_path, "w", encoding="utf-8") as f:
+            json.dump(beat_data, f, indent=2, ensure_ascii=False)
+
+        header_text = (
+            f"🎨 <b>Visuais Atualizados (Roteiro Mantido)</b>\n\n"
+            f"📌 <b>Tema:</b> {topic['title']}\n"
+            f"🎯 <b>Enfoque:</b> {angle.get('title')}\n"
+            f"🎨 <b>Novo Visual:</b> {visual.get('title')}\n\n"
+            f"<b>Roteiro Mantido ({len(beats)} Beats):</b>\n\n"
+        )
+        beat_blocks = [
+            f"{idx_b}️⃣ <b>{b['title']}</b> ({b.get('duration_est_sec', 0)}s)\n<i>\"{b['narration']}\"</i>"
+            for idx_b, b in enumerate(beats, 1)
+        ]
+        footer_q = (
+            "\n\nPodemos iniciar a geração dos fotogramas no ComfyUI local para sua revisão individual?"
+            if visual
+            else "\n\nRoteiro fixado! Agora gerando 3 propostas de direção visual seguindo o esquema dos 5 beats..."
+        )
+        telegram_messages = _build_beat_telegram_messages(header_text, beat_blocks, footer_q)
+        markup = (
+            {
+                "inline_keyboard": [
+                    [
+                        {"text": "✅ Gerar Fotogramas no ComfyUI", "callback_data": make_callback_data("approve_script", slug)},
+                        {"text": "✏️ Ajustar Roteiro", "callback_data": make_callback_data("modify_script", slug)}
+                    ]
+                ]
+            }
+            if visual
+            else {
+                "inline_keyboard": [
+                    [
+                        {"text": "✏️ Ajustar Roteiro", "callback_data": make_callback_data("modify_script", slug)}
+                    ]
+                ]
+            }
+        )
+        return {
+            "project_dir": project_dir,
+            "telegram_summary": telegram_messages[0],
             "telegram_messages": telegram_messages,
             "markup": markup,
             "beats": beats
@@ -358,8 +558,9 @@ User modification request:
 "{instruction}"
 
 Task:
-Rewrite the FLUX prompt applying ONLY the user's requested modification while keeping the rest of the composition, tactile paper-collage aesthetic, and Sundiall lighting intact.
+Rewrite the FLUX prompt applying ONLY the user's requested modification while keeping the scene didactic, simple, and focused on ONE main action.
 CRITICAL RULES:
+- Describe the single most important action using the applicable questions (Who, What, How, When, Where) in specific, common everyday language (no abstract metaphors or technical jargon) so the image model interprets it accurately.
 - Output ONLY the final modified prompt in English prose (no markdown, no quotes, no commentary).
 - Keep it 100% textless, numberless, and chart-free (no words, no letters, no digits, no numbers, no data charts)."""
 
@@ -371,22 +572,49 @@ CRITICAL RULES:
                 contents=prompt,
             )
         )
-        return (res.text or current_prompt).strip().strip('"')
+        rewritten = (res.text or current_prompt).strip().strip('"')
+        return await self.prompt_reviewer.review_single_flux_prompt(rewritten)
 
-    async def modify_minimax_prompt(self, current_prompt: str, instruction: str) -> str:
+    async def modify_minimax_prompt(
+        self,
+        current_prompt: str,
+        instruction: str,
+        flux_prompt: str = "",
+        previous_flux_prompt: str = "",
+        beat_context: Optional[Dict[str, Any]] = None,
+        keyframe_image_path: Optional[Path] = None,
+    ) -> str:
         """
         Applies a user motion modification onto an existing MiniMax-H3-Tiny prompt,
-        strictly preserving the 3-block syntax and textless/numberless/chart-free rules.
+        including the active FLUX keyframe prompt, any prior keyframe prompt diff,
+        beat narrative context, and the actual <Picture 1> image when available.
         """
+        context_parts = []
+        if beat_context:
+            if beat_context.get("title"):
+                context_parts.append(f"Beat title: {beat_context['title']}")
+            if beat_context.get("narration"):
+                context_parts.append(f"Beat narration: {beat_context['narration']}")
+            if beat_context.get("scene_description"):
+                context_parts.append(f"Initial scene_description: {beat_context['scene_description']}")
+        if flux_prompt:
+            context_parts.append(f"Current active FLUX prompt for <Picture 1>:\n\"{flux_prompt}\"")
+        if previous_flux_prompt and previous_flux_prompt.strip() != flux_prompt.strip():
+            context_parts.append(f"Previous FLUX prompt (before image edit):\n\"{previous_flux_prompt}\"")
+
+        context_block = "\n\n".join(context_parts)
+        if context_block:
+            context_block = f"\nActive Keyframe & Beat Context:\n{context_block}\n"
+
         prompt = f"""You are a senior MiniMax-H3-Tiny video prompt engineer for Sundiall Editorial.
 Current MiniMax prompt:
 "{current_prompt}"
-
+{context_block}
 User motion modification request:
 "{instruction}"
 
 Task:
-Rewrite the MiniMax prompt applying the user's requested motion/animation change while keeping compositional anchoring to <Picture 1>, describing the motion in plain geometric and physical visual terms (never use proper nouns or technical jargon that the video VAE cannot recognize), and preserving tactile paper-collage integrity.
+Rewrite the MiniMax prompt applying the user's requested motion/animation change while keeping compositional anchoring to <Picture 1> (the attached reference image and active FLUX prompt above). Focus on ONE clear main action, describing Who, What, How, When, and Where in specific, common everyday language (never use proper nouns, abstract metaphors, or technical jargon that the video VAE cannot recognize).
 
 CRITICAL SYNTAX (MUST FOLLOW EXACTLY):
 For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.
@@ -395,17 +623,32 @@ integrated_multimodal_description: [Shot 1] <Describe the geometric and physical
 overall_soundscape: N/A
 non_diegetic_music: N/A
 
-Output ONLY the 3-block prompt, no markdown fences or extra commentary."""
+Output ONLY the 3-block prompt, no markdown fences or extra commentary. NEVER refuse or ask for missing context — use the provided FLUX prompt, beat context, and attached <Picture 1> image."""
+
+        contents: Any = prompt
+        if keyframe_image_path and Path(keyframe_image_path).exists():
+            try:
+                img_bytes = Path(keyframe_image_path).read_bytes()
+                contents = [
+                    types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
+                    types.Part.from_text(text=prompt),
+                ]
+            except Exception as img_err:
+                logger.warning(f"Could not attach keyframe image {keyframe_image_path}: {img_err}")
 
         loop = asyncio.get_running_loop()
         res = await loop.run_in_executor(
             None,
             lambda: self.gemini_client.models.generate_content(
                 model=GEMINI_MODEL,
-                contents=prompt,
+                contents=contents,
             )
         )
-        return (res.text or current_prompt).strip().strip('`')
+        candidate = (res.text or "").strip().strip('`')
+        if "integrated_multimodal_description:" not in candidate:
+            logger.warning("modify_minimax_prompt returned non-3-block output; keeping current_prompt.")
+            return current_prompt
+        return candidate
 
     async def patch_beat_text(self, slug: str, beat_id: str, instruction: str) -> Dict[str, Any]:
         """

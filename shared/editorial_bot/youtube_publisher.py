@@ -139,9 +139,23 @@ def _probe_url_sync(url: str, timeout: float = 8.0) -> Optional[str]:
         return None
 
 
+def _is_generic_homepage_url(url: str) -> bool:
+    """Return True when URL points only to a root homepage (no path and no query)."""
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+        return parsed.path.strip("/") == "" and not parsed.query
+    except Exception:
+        return False
+
+
 def _check_and_repair_url_sync(url: str) -> Optional[str]:
-    """Verify URL is externally accessible (HTTP < 400, no soft-404). Rejects broken links instead of downgrading to bare homepages."""
-    return _probe_url_sync(url)
+    """Verify URL is externally accessible (HTTP < 400, no soft-404) and not a generic root homepage."""
+    if _is_generic_homepage_url(url):
+        return None
+    final_url = _probe_url_sync(url)
+    if final_url and _is_generic_homepage_url(final_url):
+        return None
+    return final_url
 
 
 async def _verify_description_urls(description: str) -> str:
@@ -200,8 +214,16 @@ def _fallback_metadata(beats_data: Dict[str, Any], locale: str) -> Dict[str, Any
 
 
 async def _build_verified_sources_block(beats_data: Dict[str, Any], locale: str) -> str:
-    """Normalize and externally verify all sources from beats.json."""
+    """Normalize and externally verify all specific (non-homepage) sources from beats.json."""
     raw_sources = [_normalize_source_line(s) for s in (beats_data.get("sources") or []) if str(s).strip()]
+    source_url = (beats_data.get("source_url") or beats_data.get("source_link") or "").strip()
+    if source_url and not any(source_url in s for s in raw_sources):
+        orig_label = {
+            "pt_br": "📰 Notícia original",
+            "en_us": "📰 Original report",
+            "es_mx": "📰 Noticia original",
+        }.get(locale, "📰 Original report")
+        raw_sources.insert(0, f"{orig_label} — {_normalize_source_line(source_url)}")
     if not raw_sources:
         return ""
     sources_label = {

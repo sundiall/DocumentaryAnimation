@@ -3,6 +3,7 @@ import html
 import json
 import logging
 import os
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 from google import genai
@@ -43,8 +44,13 @@ class EditorialAgentBrain:
             bot.current_proposals = data.get("current_proposals", {})
             bot.current_angles = data.get("current_angles", {})
             bot.current_visuals = data.get("current_visuals", {})
+            bot.keep_script_on_visual_change = bool(data.get("keep_script_on_visual_change", False))
+            bot.seen_topic_titles = list(data.get("seen_topic_titles", []))
             bot.approved_beats = {
                 k: set(v) for k, v in data.get("approved_beats", {}).items()
+            }
+            bot.approved_beat_visuals = {
+                k: set(v) for k, v in data.get("approved_beat_visuals", {}).items()
             }
             self.history = data.get("history", [])[-20:]
             logger.info(f"Session restored: state={bot.current_state}, slug={bot.active_project_slug}")
@@ -62,7 +68,10 @@ class EditorialAgentBrain:
                 "current_proposals": bot.current_proposals,
                 "current_angles": bot.current_angles,
                 "current_visuals": bot.current_visuals,
+                "keep_script_on_visual_change": bot.keep_script_on_visual_change,
+                "seen_topic_titles": getattr(bot, "seen_topic_titles", [])[-60:],
                 "approved_beats": {k: list(v) for k, v in bot.approved_beats.items()},
+                "approved_beat_visuals": {k: list(v) for k, v in getattr(bot, "approved_beat_visuals", {}).items()},
                 "history": self.history[-30:],
             }
             with open(SESSION_FILE, "w", encoding="utf-8") as f:
@@ -81,8 +90,11 @@ class EditorialAgentBrain:
         bot.current_angles = {}
         bot.current_visuals = {}
         bot.approved_beats = {}
+        bot.approved_beat_visuals = {}
+        bot.seen_topic_titles = []
         bot.editing_beat_id = None
         bot.editing_base_prompt = None
+        bot.editing_visual_beat_id = None
         bot.pending_topic_text = None
         if SESSION_FILE.exists():
             try:
@@ -95,10 +107,25 @@ class EditorialAgentBrain:
         clean = (text or "").strip()
         if not clean:
             return
-        self.history.append({"role": role, "text": clean[:600]})
+        self.history.append({"role": role, "text": clean[:3500]})
         self.history = self.history[-30:]
         if bot is not None:
             self.save_session(bot)
+
+    @staticmethod
+    def _markdown_to_telegram_html(text: str) -> str:
+        """Converts accidental Markdown (**bold**, ### headers, ---) into clean Telegram HTML."""
+        if not text:
+            return text
+        # Escape raw HTML angle brackets only if no HTML tags are already present
+        if not re.search(r"</?(b|i|code|pre|a|u|s)\b", text):
+            text = html.escape(text)
+        text = re.sub(r"^#{1,6}\s+(.+)$", r"<b>\1</b>", text, flags=re.MULTILINE)
+        text = re.sub(r"^\s*---+\s*$", "", text, flags=re.MULTILINE)
+        text = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", text)
+        text = re.sub(r"(?<!\*)\*([^*\n]+?)\*(?!\*)", r"<i>\1</i>", text)
+        text = re.sub(r"`([^`\n]+?)`", r"<code>\1</code>", text)
+        return re.sub(r"\n{3,}", "\n\n", text).strip()
 
     def _build_context_snapshot(self, bot: Any) -> str:
         beats_summary = ""
@@ -168,6 +195,11 @@ class EditorialAgentBrain:
                     ),
                 ),
                 types.FunctionDeclaration(
+                    name="propose_angle_options",
+                    description="Genera 3 nuevas propuestas de enfoque editorial con botones [1][2][3] en Telegram para el tema activo, retomando el flujo en STAGE_2_ANGLES.",
+                    parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+                ),
+                types.FunctionDeclaration(
                     name="set_editorial_angle",
                     description="Define el enfoque editorial sobre el tema activo (ya sea eligiendo angle_1..3 o aplicando un enfoque específico descrito por el usuario) y genera 3 opciones visuales.",
                     parameters=types.Schema(
@@ -181,6 +213,17 @@ class EditorialAgentBrain:
                     ),
                 ),
                 types.FunctionDeclaration(
+                    name="propose_visual_options",
+                    description="Genera 3 nuevas propuestas de dirección visual con botones [1][2][3] en Telegram para el tema y enfoque activos, manteniendo el guion actual si keep_script=true.",
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "keep_script": types.Schema(type=types.Type.BOOLEAN, description="True si el usuario quiere mantener el mismo guion/narración actual y solo cambiar los visuales."),
+                        },
+                        required=["keep_script"],
+                    ),
+                ),
+                types.FunctionDeclaration(
                     name="set_visual_direction",
                     description="Define la dirección visual (visual_1..3 o estilo personalizado) y genera el guion de 5 beats (beats.json).",
                     parameters=types.Schema(
@@ -189,6 +232,7 @@ class EditorialAgentBrain:
                             "visual_id": types.Schema(type=types.Type.STRING, description="ID existente (visual_1..3) o vacío si es personalizado."),
                             "visual_title": types.Schema(type=types.Type.STRING, description="Nombre de la dirección visual."),
                             "visual_description": types.Schema(type=types.Type.STRING, description="Descripción visual (sin texto ni números)."),
+                            "keep_script": types.Schema(type=types.Type.BOOLEAN, description="True si el usuario quiere mantener el guion actual y solo actualizar los visuales."),
                         },
                         required=["visual_title", "visual_description"],
                     ),
@@ -219,6 +263,22 @@ class EditorialAgentBrain:
                             "regenerate_audio": types.Schema(type=types.Type.BOOLEAN, description="Si es true, regenera el audio TTS después de editar el beat (usar true si ya existían fotogramas/audio)."),
                         },
                         required=["beat_id", "edit_instruction"],
+                    ),
+                ),
+                types.FunctionDeclaration(
+                    name="approve_script_and_start_visuals",
+                    description="Aprueba el roteiro estructurado actual y dispara en paralelo la generación del audio TTS y las 3 direções visuais gerais.",
+                    parameters=types.Schema(type=types.Type.OBJECT, properties={}),
+                ),
+                types.FunctionDeclaration(
+                    name="approve_beat_visual",
+                    description="Aprueba la explicación visual de un beat (beat-01..beat-05) o 'all', disparando la generación del fotograma individual en ComfyUI.",
+                    parameters=types.Schema(
+                        type=types.Type.OBJECT,
+                        properties={
+                            "beat_id": types.Schema(type=types.Type.STRING, description="ID del beat (ej. beat-01) o 'all'."),
+                        },
+                        required=["beat_id"],
                     ),
                 ),
                 types.FunctionDeclaration(
@@ -352,15 +412,16 @@ Tienes contexto completo del estado actual del pipeline de producción de videos
 
 REGLAS CRÍTICAS DE CONTEXTUALIZACIÓN:
 1. SIEMPRE revisa `current_state`, `active_topic`, `active_angle`, `active_visual`, `existing_artifacts` y el historial reciente antes de actuar.
-2. El usuario puede retroceder en cualquier momento a cualquier etapa y rehacer una parte puntual (`set_editorial_angle`, `set_visual_direction`, `patch_beat_script`, `update_script`, `generate_narration_only`, `modify_or_reroll_keyframe`, `update_minimax_prompt_and_animate`, `update_project_date_and_rerender`, `render_final_video`, `localize_and_render`) SIN perder el contexto ni reiniciar el proyecto. NUNCA llames `select_topic_or_custom` (que crea una carpeta nueva) salvo que el usuario pida explícitamente un tema nuevo distinto.
-3. Si ya hay un `active_topic` y el usuario pide un enfoque específico, ajustes al enfoque o cambiar el ángulo, usa `set_editorial_angle` sobre el tema activo. Si ya hay un `active_angle` y describe un estilo visual, usa `set_visual_direction`.
+2. El usuario puede retroceder o retomar el flujo en cualquier momento y en cualquier etapa (`fetch_news_proposals` -> STAGE_1, `propose_angle_options`/`set_editorial_angle` -> STAGE_2 -> guion fijo en STAGE_4 y 3 propuestas visuales en STAGE_3, `propose_visual_options`/`set_visual_direction` -> STAGE_3/STAGE_4 manteniendo guion, `patch_beat_script`/`update_script` -> STAGE_4, `start_keyframe_production`/`modify_or_reroll_keyframe`/`update_minimax_prompt_and_animate` -> STAGE_5, `render_final_video`/`localize_and_render`/`update_project_date_and_rerender` -> VIDEO) SIN perder el contexto. SIEMPRE llama la herramienta correspondiente para actualizar `current_state`/progreso y mostrar la misma interfaz con botones del flujo normal. NUNCA simules opciones o pasos en texto plano sin llamar a la herramienta, y NUNCA llames `select_topic_or_custom` salvo que el usuario pida explícitamente un tema nuevo distinto.
+3. Si ya hay un `active_topic` y pide nuevos enfoques o volver a elegir enfoque, usa `propose_angle_options`; si describe un enfoque específico, usa `set_editorial_angle`. Usa `propose_visual_options(keep_script=true)` ÚNICAMENTE cuando pida generar 3 nuevas opciones visuales. Cuando el usuario ELIJA, CONFIRME o NOMBRE una opción ya dada (ej. "opción 2", "confirmo la opción 2", "retrocede, la opción 2 ya era un estilo visual") o describa un estilo visual concreto, usa SIEMPRE `set_visual_direction` (pasando `keep_script=true` si pide mantener el guion), NUNCA `propose_visual_options`.
 4. Si pide cambiar una palabra, pronunciación, frase, título o texto de UN beat específico (o un ajuste puntual sin reescribir todo), usa SIEMPRE `patch_beat_script` (NO `update_script`). Usa `update_script` únicamente cuando pida reescribir todo el guion completo.
 5. Si pide generar o regenerar ÚNICAMENTE la narración / locución / audio del guion sin rehacer imágenes, usa `generate_narration_only` (NUNCA `start_keyframe_production`, que sobreescribe los fotogramas).
 6. Si pide modificar una imagen/fotograma de un beat, usa `modify_or_reroll_keyframe`. Si pide cambiar el movimiento o animación de video (MiniMax) de un beat específico, usa `update_minimax_prompt_and_animate`.
 7. Si pide cambiar la fecha del proyecto, poner la fecha de hoy o re-renderizar con una fecha nueva, usa `update_project_date_and_rerender` (mantiene intactos todos los archivos y traduce la fecha a cada idioma).
 8. Si pide localizar, traducir o renderizar las versiones en inglés (`en_us` / `EN-US`), español (`es_mx` / `ES-MX`) o ambas, usa `localize_and_render`, pasando cualquier instrucción sobre adaptación de datos, porcentajes o puntos de entrada en `custom_instructions`.
 9. Si solo hace una pregunta, pide opinión o conversa, responde directamente sin llamar herramientas innecesarias.
-10. NUNCA digas que no tienes herramienta para editar un beat (`patch_beat_script`), cambiar la fecha (`update_project_date_and_rerender`), localizar y renderizar EN-US/ES-MX (`localize_and_render`), editar `minimax_prompt`, `beats.json` o generar únicamente la narración: SÍ tienes todas esas herramientas.
+10. NUNCA digas que no tienes herramienta para editar un beat (`patch_beat_script`), proponer nuevos visuales (`propose_visual_options`), cambiar la fecha (`update_project_date_and_rerender`), localizar y renderizar EN-US/ES-MX (`localize_and_render`), editar `minimax_prompt`, `beats.json` o generar únicamente la narración: SÍ tienes todas esas herramientas.
+11. Si respondes texto directamente sin llamar herramienta, usa SOLO formato HTML de Telegram (`<b>`, `<i>`, `<code>`), NUNCA Markdown (`**`, `###`, `---`).
 
 ESTADO ACTUAL DEL PIPELINE:
 {ctx_json}"""
@@ -402,7 +463,8 @@ ESTADO ACTUAL DEL PIPELINE:
                 ).strip()
                 if reply_text:
                     self.record_turn("model", reply_text, bot=bot)
-                    await bot.tg.send_message(chat_id, reply_text)
+                    formatted_reply = self._markdown_to_telegram_html(reply_text)
+                    await bot.tg.send_message(chat_id, formatted_reply)
 
     async def _dispatch_tool(self, chat_id: int, name: str, args: Dict[str, Any], bot: Any):
         logger.info(f"Agent invoking tool: {name}({args})")
@@ -420,6 +482,14 @@ ESTADO ACTUAL DEL PIPELINE:
                     await bot.handle_custom_topic_text(chat_id, title)
                 else:
                     await bot.tg.send_message(chat_id, "⚠️ Indica qué tema deseas desarrollar.")
+        elif name == "propose_angle_options":
+            if not bot.active_topic:
+                await bot.tg.send_message(chat_id, "⚠️ No hay un tema activo todavía. Usa /pautas o dime el tema primero.")
+                return
+            tid = bot.active_topic.get("id", "topic_1")
+            if tid not in bot.current_proposals:
+                bot.current_proposals[tid] = bot.active_topic
+            await bot.handle_select_topic(chat_id, tid)
         elif name == "set_editorial_angle":
             aid = args.get("angle_id", "").strip()
             if aid and aid in bot.current_angles:
@@ -436,7 +506,18 @@ ESTADO ACTUAL DEL PIPELINE:
                 }
                 bot.current_angles["angle_custom"] = custom_angle
                 await bot.handle_select_angle(chat_id, "angle_custom")
+        elif name == "propose_visual_options":
+            if not bot.active_topic or not bot.active_angle:
+                await bot.tg.send_message(chat_id, "⚠️ Falta definir tema o enfoque antes de proponer nuevos visuales.")
+                return
+            bot.keep_script_on_visual_change = bool(args.get("keep_script", True))
+            aid = bot.active_angle.get("id", "angle_1")
+            if aid not in bot.current_angles:
+                bot.current_angles[aid] = bot.active_angle
+            await bot.handle_select_angle(chat_id, aid)
         elif name == "set_visual_direction":
+            if "keep_script" in args:
+                bot.keep_script_on_visual_change = bool(args.get("keep_script"))
             vid = args.get("visual_id", "").strip()
             if vid and vid in bot.current_visuals:
                 await bot.handle_select_visual(chat_id, vid)
@@ -466,6 +547,7 @@ ESTADO ACTUAL DEL PIPELINE:
                 custom_notes=notes,
             )
             bot.current_state = "STAGE_4_SCRIPT"
+            bot.approved_beats[slug] = set()
             self.save_session(bot)
             await bot.send_script_result(chat_id, result)
         elif name == "patch_beat_script":
@@ -479,6 +561,8 @@ ESTADO ACTUAL DEL PIPELINE:
             await bot.tg.send_message(chat_id, f"✂️ <i>Editando quirúrgicamente <b>{html.escape(bid)}</b> sin alterar los demás beats...</i>")
             patch_res = await bot.researcher.patch_beat_text(slug, bid, instr)
             ub = patch_res["updated_beat"]
+            bot.current_state = "STAGE_4_SCRIPT"
+            self.save_session(bot)
             await bot.tg.send_message(
                 chat_id,
                 f"✅ <b>{html.escape(bid)}</b> actualizado en <code>{html.escape(slug)}</code>:\n"
@@ -487,14 +571,39 @@ ESTADO ACTUAL DEL PIPELINE:
                 reply_markup={
                     "inline_keyboard": [
                         [
+                            {"text": "✅ Gerar Fotogramas no ComfyUI", "callback_data": bot._cb("approve_script", slug)},
+                        ],
+                        [
                             {"text": "🎙️ Regerar Áudio", "callback_data": f"regen_audio:{slug}"},
                             {"text": "⏭️ Saltar / Ver Ativos", "callback_data": f"skip_to_visuals:{slug}"},
-                        ]
+                        ],
                     ]
                 },
             )
             if regen_audio:
                 await bot.handle_generate_narration(chat_id, slug)
+        elif name == "approve_script_and_start_visuals":
+            slug = bot.active_project_slug
+            if not slug:
+                await bot.tg.send_message(chat_id, "⚠️ No hay proyecto activo.")
+                return
+            await bot.handle_approve_script_and_start_visuals(chat_id, slug)
+        elif name == "approve_beat_visual":
+            slug = bot.active_project_slug
+            bid = (args.get("beat_id") or "beat-01").strip()
+            if not slug:
+                await bot.tg.send_message(chat_id, "⚠️ No hay proyecto activo.")
+                return
+            if bid.lower() in ("all", "todos", "todas"):
+                beats_path = PROJECTS_DIR / slug / "beats.json"
+                beat_ids = [f"beat-{i:02d}" for i in range(1, 6)]
+                if beats_path.exists():
+                    with open(beats_path, "r", encoding="utf-8") as f:
+                        beat_ids = [b.get("id") for b in json.load(f).get("beats", []) if b.get("id")] or beat_ids
+                for b_item in beat_ids:
+                    await bot.handle_approve_single_beat_visual(chat_id, slug, b_item)
+            else:
+                await bot.handle_approve_single_beat_visual(chat_id, slug, bid)
         elif name == "start_keyframe_production":
             slug = bot.active_project_slug
             if not slug:
@@ -522,6 +631,8 @@ ESTADO ACTUAL DEL PIPELINE:
                     override = await bot.researcher.modify_flux_prompt(base_prompt, instr)
                 else:
                     override = instr
+            bot.current_state = "STAGE_5_KEYFRAMES"
+            self.save_session(bot)
             await bot.handle_reroll_keyframe(chat_id, slug, bid, prompt_override=override)
         elif name == "approve_keyframe_and_animate":
             slug = bot.active_project_slug
@@ -539,7 +650,10 @@ ESTADO ACTUAL DEL PIPELINE:
                 for b_item in beat_ids:
                     ref_img = PROJECTS_DIR / slug / "keyframes" / f"{b_item}.png"
                     clip_mp4 = PROJECTS_DIR / slug / "clips" / f"{b_item}.mp4"
-                    if ref_img.exists() and not clip_mp4.exists():
+                    needs_clip = ref_img.exists() and (
+                        not clip_mp4.exists() or ref_img.stat().st_mtime > clip_mp4.stat().st_mtime
+                    )
+                    if needs_clip:
                         await bot.trigger_approve_and_animate(chat_id, slug, b_item)
                         triggered.append(b_item)
                 if not triggered:
@@ -565,8 +679,40 @@ ESTADO ACTUAL DEL PIPELINE:
                 await bot.tg.send_message(chat_id, f"⚠️ Beat <code>{bid}</code> no encontrado en <code>beats.json</code>.")
                 return
             current_mp = target_beat.get("minimax_prompt", "")
+            active_flux = (
+                bot.video_pipeline.get_active_keyframe_prompt(slug, bid)
+                or target_beat.get("flux_prompt", "")
+                or target_beat.get("scene_description", "")
+            )
+            prev_flux = ""
+            try:
+                v_data = bot.video_pipeline.get_keyframe_versions(slug, bid)
+                versions = v_data.get("versions", [])
+                active_v = v_data.get("active_version")
+                prior = [
+                    v.get("prompt", "")
+                    for v in versions
+                    if v.get("version") != active_v and v.get("prompt") and v.get("prompt") != "Original keyframe"
+                ]
+                if prior:
+                    prev_flux = prior[-1]
+            except Exception:
+                prev_flux = ""
+
+            kf_path = PROJECTS_DIR / slug / "keyframes" / f"{bid}.png"
             await bot.tg.send_message(chat_id, f"🧠 <i>Actualizando prompt de animación MiniMax para <b>{bid}</b>...</i>")
-            new_mp = await bot.researcher.modify_minimax_prompt(current_mp, instr)
+            new_mp = await bot.researcher.modify_minimax_prompt(
+                current_mp,
+                instr,
+                flux_prompt=active_flux,
+                previous_flux_prompt=prev_flux,
+                beat_context={
+                    "title": target_beat.get("title", ""),
+                    "narration": target_beat.get("narration", ""),
+                    "scene_description": target_beat.get("scene_description", ""),
+                },
+                keyframe_image_path=kf_path if kf_path.exists() else None,
+            )
             target_beat["minimax_prompt"] = new_mp
             with open(beats_path, "w", encoding="utf-8") as f:
                 json.dump(bdata, f, indent=2, ensure_ascii=False)
@@ -575,6 +721,8 @@ ESTADO ACTUAL DEL PIPELINE:
                 f"🎞️ <b>Nuevo prompt MiniMax ({bid}):</b>\n<pre>{html.escape(new_mp)}</pre>"
             )
             if reanimate:
+                bot.current_state = "STAGE_5_KEYFRAMES"
+                self.save_session(bot)
                 await bot.trigger_approve_and_animate(chat_id, slug, bid)
         elif name == "render_final_video":
             slug = bot.active_project_slug

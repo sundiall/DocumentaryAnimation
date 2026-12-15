@@ -20,7 +20,7 @@ from logging.handlers import RotatingFileHandler
 from .credit_guard import CreditGuard
 from .news_curator import NewsCurator
 from .researcher import EditorialResearcher, ensure_dated_slug
-from .telegram_client import TelegramClient, make_callback_data, resolve_callback_slug
+from .telegram_client import TelegramClient, make_callback_data, resolve_callback_slug, split_text_chunks
 from .video_pipeline import VideoPipelineRunner
 from .taste_engine import TasteEngine
 from .youtube_publisher import (
@@ -71,10 +71,14 @@ class EditorialBotDaemon:
         self.active_project_slug: Optional[str] = None
         self.pending_topic_text: Optional[str] = None
 
-        self.current_state: str = "IDLE"  # IDLE, STAGE_1_TOPICS, STAGE_2_ANGLES, STAGE_3_VISUALS, STAGE_4_SCRIPT, STAGE_5_KEYFRAMES
+        self.current_state: str = "IDLE"  # IDLE, STAGE_1_TOPICS, STAGE_2_ANGLES, STAGE_3_VISUALS, STAGE_3B_BEAT_EXPLANATIONS, STAGE_4_SCRIPT, STAGE_5_KEYFRAMES
         self.editing_beat_id: Optional[str] = None
         self.editing_base_prompt: Optional[str] = None
+        self.editing_visual_beat_id: Optional[str] = None
+        self.keep_script_on_visual_change: bool = False
+        self.seen_topic_titles: List[str] = []
         self.approved_beats: Dict[str, Set[str]] = {}
+        self.approved_beat_visuals: Dict[str, Set[str]] = {}
         self.active_clip_tasks: Dict[tuple, asyncio.Task] = {}
         self.clip_task_status: Dict[tuple, Dict[str, Any]] = {}
         self.active_publish_tasks: Dict[str, asyncio.Task] = {}
@@ -145,9 +149,18 @@ class EditorialBotDaemon:
                     pass
 
         try:
-            proposals = await self.curator.get_yesterday_news_proposals(on_progress=report_progress)
+            proposals = await self.curator.get_yesterday_news_proposals(
+                on_progress=report_progress,
+                excluded_titles=self.seen_topic_titles,
+            )
             self.current_proposals = {p["id"]: p for p in proposals}
+            for p in proposals:
+                t = (p.get("title") or "").strip()
+                if t and t not in self.seen_topic_titles:
+                    self.seen_topic_titles.append(t)
+            self.seen_topic_titles = self.seen_topic_titles[-60:]
             self.current_state = "STAGE_1_TOPICS"
+            self.agent.save_session(self)
 
             msg_data = self.curator.format_proposals_message(proposals)
             if status_msg and "message_id" in status_msg:
@@ -206,7 +219,7 @@ class EditorialBotDaemon:
             logger.error(f"Error generating angles: {e}")
             await self.tg.send_message(chat_id, f"❌ Erro ao gerar enfoques: {e}")
 
-    # --- ETAPA 3: Seleção do Enfoque -> Sugestão de 3 Opções de Visual ---
+    # --- ETAPA 3: Seleção do Enfoque -> Roteiro Fixo (61s) -> 3 Propostas de Visual ---
     async def handle_select_angle(self, chat_id: int, angle_id: str):
         angle = self.current_angles.get(angle_id)
         if not angle or not self.active_topic:
@@ -214,30 +227,123 @@ class EditorialBotDaemon:
             return
 
         self.active_angle = angle
-        self.current_state = "STAGE_3_VISUALS"
+        slug = self.active_project_slug or self.active_topic.get("slug")
+        if slug:
+            slug = self._format_dated_slug(slug)
+            self.active_project_slug = slug
+        self.current_state = "STAGE_4_SCRIPT"
 
-        await self.tg.send_message(chat_id, f"🎨 <i>Enfoque escolhido: <b>{angle['title']}</b>\nCriando 3 opções de direção visual e esquemas animados...</i>")
+        await self.tg.send_message(
+            chat_id,
+            f"📝 <i>Enfoque escolhido: <b>{angle['title']}</b>\n"
+            f"Gerando o roteiro completo de 5 beats (61s exatos) antes das propostas visuais...</i>"
+        )
 
         try:
-            visuals = await self.researcher.generate_visual_options(self.active_topic, angle)
-            self.current_visuals = {v["id"]: v for v in visuals}
+            script_result = await self.researcher.generate_beats_and_script(
+                slug=slug,
+                topic=self.active_topic,
+                angle=angle,
+                visual=None,
+            )
+            self.current_state = "STAGE_4_SCRIPT"
+            self.agent.save_session(self)
+            await self.send_script_result(chat_id, script_result)
+        except Exception as e:
+            logger.error(f"Error generating script: {e}")
+            await self.tg.send_message(chat_id, f"❌ Erro ao gerar roteiro: {e}")
 
-            text = f"🎨 <b>Opções de Direção Visual:</b>\n\n"
+    async def handle_approve_script_and_start_visuals(self, chat_id: int, slug: str):
+        """
+        Ao aprovar o roteiro:
+        1) Gera o áudio da narração em paralelo;
+        2) Gera apenas as 3 direções visuais gerais (sem beat a beat ainda).
+        """
+        beats_file = PROJECTS_DIR / slug / "beats.json"
+        beats_brief: List[Dict[str, Any]] = []
+        topic = self.active_topic
+        angle = self.active_angle
+        if beats_file.exists():
+            try:
+                with open(beats_file, "r", encoding="utf-8") as f:
+                    bdata = json.load(f)
+                beats_brief = [
+                    {"id": b.get("id"), "title": b.get("title"), "narration": b.get("narration")}
+                    for b in bdata.get("beats", [])
+                ]
+                if not topic:
+                    topic = {"slug": slug, "title": bdata.get("title", slug), "summary": ""}
+                    self.active_topic = topic
+                if not angle:
+                    angle = {"title": "Editorial", "focus": bdata.get("title", slug)}
+                    self.active_angle = angle
+            except Exception as e:
+                logger.warning(f"Could not read beats.json for {slug}: {e}")
+
+        if not topic or not angle:
+            await self.tg.send_message(chat_id, "⚠️ Dados do roteiro não encontrados. Reinicie via /pautas.")
+            return
+
+        await self.tg.send_message(
+            chat_id,
+            "✅ <b>Roteiro aprovado!</b>\n"
+            "🎙️ Sintetizando a narração em paralelo com 🎨 3 direções visuais gerais..."
+        )
+
+        async def _gen_audio():
+            ok_vo = await self.video_pipeline.generate_voiceover(slug)
+            if ok_vo:
+                full_mp3 = await self.video_pipeline.build_full_narration_mp3(slug)
+                if full_mp3 and full_mp3.exists():
+                    await self.tg.send_audio(
+                        chat_id,
+                        full_mp3,
+                        caption=f"🎙️ <b>Narração completa gerada:</b> <code>{slug}</code>",
+                        title=f"Narração - {slug}",
+                        performer="Sundiall Editorial",
+                    )
+            else:
+                await self.tg.send_message(chat_id, f"⚠️ Falha ao sintetizar áudio para <code>{slug}</code>.")
+
+        async def _gen_visual_dirs():
+            return await self.researcher.generate_visual_options(
+                topic,
+                angle,
+                beats_brief=beats_brief,
+                general_only=True,
+            )
+
+        try:
+            _, visuals = await asyncio.gather(_gen_audio(), _gen_visual_dirs())
+            self.current_visuals = {v["id"]: v for v in visuals}
+            self.current_state = "STAGE_3_VISUALS"
+            self.agent.save_session(self)
+
+            lines = ["🎨 <b>Direções Visuais Gerais (Escolha 1):</b>\n"]
             buttons_row = []
             for i, v in enumerate(visuals, 1):
-                text += f"<b>[{i}] {v['title']}</b>\n"
-                text += f"🖌️ <b>Elementos:</b> {v['description']}\n\n"
+                title_esc = html.escape(v.get("title", f"Opção {i}"))
+                aesthetic = html.escape(v.get("aesthetic") or v.get("description", ""))
+                palette = html.escape(v.get("palette", ""))
+                lines.append(f"<b>[{i}] {title_esc}</b>")
+                if aesthetic:
+                    lines.append(f"🎨 <b>Estética:</b> {aesthetic}")
+                if palette:
+                    lines.append(f"🖌️ <b>Paleta:</b> <i>{palette}</i>")
+                lines.append("")
                 buttons_row.append({"text": str(i), "callback_data": f"sel_vis:{v['id']}"})
 
-            text += "👉 <i>Selecione o número do visual desejado ou descreva seu próprio estilo visual:</i>"
-            markup = {"inline_keyboard": [buttons_row]}
-            await self.tg.send_message(chat_id, text, reply_markup=markup)
-
+            lines.append("👉 <i>Selecione o número da direção visual desejada para detalhar beat por beat:</i>")
+            await self.tg.send_message(
+                chat_id,
+                "\n".join(lines),
+                reply_markup={"inline_keyboard": [buttons_row]},
+            )
         except Exception as e:
-            logger.error(f"Error generating visuals: {e}")
-            await self.tg.send_message(chat_id, f"❌ Erro ao gerar opções visuais: {e}")
+            logger.error(f"Error in parallel audio/visual directions: {e}", exc_info=True)
+            await self.tg.send_message(chat_id, f"❌ Erro ao gerar direções visuais: {e}")
 
-    # --- ETAPA 4: Seleção do Visual -> Geração do Roteiro de 5 Beats (61s) ---
+    # --- ETAPA 4: Seleção do Visual -> Gera Explicações Beat a Beat para Aprovação Individual ---
     async def handle_select_visual(self, chat_id: int, visual_id: str):
         visual = self.current_visuals.get(visual_id)
         if not visual or not self.active_topic or not self.active_angle:
@@ -245,23 +351,109 @@ class EditorialBotDaemon:
             return
 
         self.active_visual = visual
-        self.current_state = "STAGE_4_SCRIPT"
+        self.current_state = "STAGE_3B_BEAT_EXPLANATIONS"
         slug = self.active_project_slug or self.active_topic["slug"]
         self.approved_beats[slug] = set()
+        self.approved_beat_visuals[slug] = set()
+        has_fixed_script = (PROJECTS_DIR / slug / "beats.json").exists()
+        keep_script = has_fixed_script or self.keep_script_on_visual_change
+        self.keep_script_on_visual_change = False
 
-        await self.tg.send_message(chat_id, f"📝 <i>Visual selecionado: <b>{visual['title']}</b>\nEstruturando roteiro de 5 beats (61s exatos)...</i>")
+        await self.tg.send_message(
+            chat_id,
+            f"🎨 <i>Direção visual escolhida: <b>{html.escape(visual['title'])}</b>\n"
+            f"Criando e revisando (Fidelidade Didática) as explicações beat por beat...</i>"
+        )
 
         try:
-            result = await self.researcher.generate_beats_and_script(
-                slug=slug,
-                topic=self.active_topic,
-                angle=self.active_angle,
-                visual=visual
-            )
-            await self.send_script_result(chat_id, result)
+            if keep_script:
+                result = await self.researcher.update_visuals_keeping_script(
+                    slug=slug,
+                    topic=self.active_topic,
+                    angle=self.active_angle,
+                    visual=visual
+                )
+            else:
+                result = await self.researcher.generate_beats_and_script(
+                    slug=slug,
+                    topic=self.active_topic,
+                    angle=self.active_angle,
+                    visual=visual
+                )
+
+            beats = result.get("beats", [])
+            await self.send_beat_explanations_for_approval(chat_id, slug, beats)
         except Exception as e:
-            logger.error(f"Error generating script: {e}")
-            await self.tg.send_message(chat_id, f"❌ Erro ao gerar roteiro: {e}")
+            logger.error(f"Error generating beat explanations: {e}", exc_info=True)
+            await self.tg.send_message(chat_id, f"❌ Erro ao detalhar visuais por beat: {e}")
+
+    async def send_beat_explanations_for_approval(
+        self,
+        chat_id: int,
+        slug: str,
+        beats: List[Dict[str, Any]],
+    ):
+        """Sends each beat's narration + literal visual explanation + proposed animation for individual approval."""
+        total = len(beats)
+        for idx, b in enumerate(beats, 1):
+            bid = b.get("id", f"beat-{idx:02d}")
+            dur_sec = float(b.get("duration_est_sec", 5.0) or 5.0)
+            anim_sec = 6 if dur_sec > 5.0 else 5
+            narration = html.escape((b.get("narration") or "").strip())
+            vis_exp = html.escape((b.get("visual_explanation_pt") or b.get("scene_description") or "").strip())
+            anim_sum = html.escape((b.get("animation_summary") or b.get("motion_type") or "Animação sutil da cena").strip())
+            title = html.escape((b.get("title") or bid).strip())
+
+            text = (
+                f"🎬 <b>Beat {idx}/{total}: {title}</b> ({dur_sec:.1f}s)\n\n"
+                f"🗣️ <b>Narração:</b>\n<i>\"{narration}\"</i>\n\n"
+                f"🎨 <b>Cena visual proposta:</b>\n{vis_exp}\n\n"
+                f"🎞️ <b>Animação proposta (~{anim_sec}s):</b>\n{anim_sum}"
+            )
+            markup = {
+                "inline_keyboard": [
+                    [
+                        {"text": f"✅ Aprovar Beat {idx} (Gerar Fotograma)", "callback_data": self._cb("approve_beat_vis", slug, bid)},
+                        {"text": f"✏️ Ajustar Beat {idx}", "callback_data": self._cb("edit_beat_vis", slug, bid)},
+                    ]
+                ]
+            }
+            await self.tg.send_message(chat_id, text, reply_markup=markup)
+
+    async def handle_approve_single_beat_visual(self, chat_id: int, slug: str, bid: str):
+        """Approves a single beat's visual explanation and immediately generates its individual keyframe."""
+        self.approved_beat_visuals.setdefault(slug, set()).add(bid)
+        self.current_state = "STAGE_5_KEYFRAMES"
+        self.agent.save_session(self)
+
+        await self.tg.send_message(
+            chat_id,
+            f"🎨 <i>Beat <b>{html.escape(bid)}</b> aprovado! Gerando fotograma individual no ComfyUI...</i>"
+        )
+        if not await self.comfy.ensure_running():
+            await self.tg.send_message(chat_id, "❌ Não foi possível iniciar o ComfyUI local. Verifique os caminhos.")
+            return
+
+        img_path = await self.video_pipeline.generate_single_keyframe(slug, bid)
+        if not img_path or not img_path.exists():
+            await self.tg.send_message(chat_id, f"❌ Falha ao gerar o fotograma de <b>{html.escape(bid)}</b>.")
+            return
+
+        beats_file = PROJECTS_DIR / slug / "beats.json"
+        beat_data: Dict[str, Any] = {"id": bid, "title": bid}
+        idx, total = 1, 5
+        if beats_file.exists():
+            with open(beats_file, "r", encoding="utf-8") as f:
+                beats = json.load(f).get("beats", [])
+            total = len(beats) or total
+            for i, b in enumerate(beats, 1):
+                if b.get("id") == bid:
+                    beat_data = b
+                    idx = i
+                    break
+
+        await self.send_keyframe_to_chat(chat_id, slug, bid, idx, total, img_path, beat_data)
+        await self.send_keyframe_summary(chat_id, slug)
 
     def _has_existing_visuals(self, slug: str) -> bool:
         proj_dir = PROJECTS_DIR / slug
@@ -302,31 +494,35 @@ class EditorialBotDaemon:
             await self.tg.send_message(chat_id, "❌ Não foi possível iniciar o ComfyUI local. Verifique os caminhos.")
             return
 
-        # 1. Voiceover
-        await self.tg.send_message(chat_id, "🎙️ <b>[1/2] Sintetizando locução em português brasileiro...</b>")
-        ok_vo = await self.video_pipeline.generate_voiceover(slug)
-        if ok_vo:
-            full_mp3 = await self.video_pipeline.build_full_narration_mp3(slug)
-            if full_mp3 and full_mp3.exists():
-                await self.tg.send_audio(
-                    chat_id,
-                    full_mp3,
-                    caption=f"🎙️ <b>Narração completa gerada:</b> <code>{slug}</code>",
-                    title=f"Narração - {slug}",
-                    performer="Sundiall Editorial",
-                )
-            else:
-                audio_dir = PROJECTS_DIR / slug / "audio"
-                for mp3_path in sorted(audio_dir.glob("beat-*.mp3")) if audio_dir.exists() else []:
+        # 1. Voiceover (skip if already synthesized in parallel at script approval)
+        audio_dir = PROJECTS_DIR / slug / "audio"
+        has_all_audio = audio_dir.exists() and len(list(audio_dir.glob("beat-*.mp3"))) >= 5
+        if has_all_audio:
+            await self.tg.send_message(chat_id, "🎙️ <b>[1/2] Narração em áudio já pronta!</b> Pulando para renderização...")
+        else:
+            await self.tg.send_message(chat_id, "🎙️ <b>[1/2] Sintetizando locução em português brasileiro...</b>")
+            ok_vo = await self.video_pipeline.generate_voiceover(slug)
+            if ok_vo:
+                full_mp3 = await self.video_pipeline.build_full_narration_mp3(slug)
+                if full_mp3 and full_mp3.exists():
                     await self.tg.send_audio(
                         chat_id,
-                        mp3_path,
-                        caption=f"🎙️ <b>{mp3_path.stem}</b> (<code>{slug}</code>)",
-                        title=f"{slug} - {mp3_path.stem}",
+                        full_mp3,
+                        caption=f"🎙️ <b>Narração completa gerada:</b> <code>{slug}</code>",
+                        title=f"Narração - {slug}",
                         performer="Sundiall Editorial",
                     )
-        else:
-            await self.tg.send_message(chat_id, f"⚠️ Falha ao sintetizar o áudio de narração para <code>{slug}</code>.")
+                else:
+                    for mp3_path in sorted(audio_dir.glob("beat-*.mp3")) if audio_dir.exists() else []:
+                        await self.tg.send_audio(
+                            chat_id,
+                            mp3_path,
+                            caption=f"🎙️ <b>{mp3_path.stem}</b> (<code>{slug}</code>)",
+                            title=f"{slug} - {mp3_path.stem}",
+                            performer="Sundiall Editorial",
+                        )
+            else:
+                await self.tg.send_message(chat_id, f"⚠️ Falha ao sintetizar o áudio de narração para <code>{slug}</code>.")
 
         # 2. Keyframes
         await self.tg.send_message(
@@ -336,46 +532,70 @@ class EditorialBotDaemon:
         )
 
         async def on_keyframe_ready(bid: str, idx: int, total: int, img_path: Path, beat_data: Dict[str, Any]):
-            v_data = self.video_pipeline.get_keyframe_versions(slug, bid)
-            v_count = len(v_data.get("versions", []))
-            active_v = v_data.get("active_version", 1)
-
-            full_narration = beat_data.get("narration", "").strip()
-            full_caption = (
-                f"📸 <b>Fotograma Beat {idx}/{total}:</b> {beat_data.get('title')}\n"
-                f"🗣️ <i>\"{full_narration}\"</i>\n"
-                f"🏷️ <i>Versão Ativa: v{active_v}</i>"
-            )
-            narration_overflow = len(full_caption) > 1000
-            caption = (
-                f"📸 <b>Fotograma Beat {idx}/{total}:</b> {beat_data.get('title')}\n"
-                f"🏷️ <i>Versão Ativa: v{active_v}</i>"
-                if narration_overflow else full_caption
-            )
-            buttons = [
-                {"text": "✅ Aprovar", "callback_data": self._cb("kf_approve", slug, bid)},
-                {"text": "🔄 Reroll", "callback_data": self._cb("kf_reroll", slug, bid)},
-                {"text": "✏️ Modificar", "callback_data": self._cb("kf_edit", slug, bid)}
-            ]
-            rows = [buttons]
-            if v_count > 1:
-                rows.append([{"text": f"⏮️ Versões Anteriores ({v_count} salvas)", "callback_data": self._cb("kf_versions", slug, bid)}])
-
-            await self.tg.send_photo(chat_id, img_path, caption=caption, reply_markup={"inline_keyboard": rows})
-            if narration_overflow and full_narration:
-                await self.tg.send_message(
-                    chat_id,
-                    f"🗣️ <b>Locução completa ({bid}):</b>\n<i>\"{html.escape(full_narration)}\"</i>"
-                )
-            full_prompt = self.video_pipeline.get_active_keyframe_prompt(slug, bid)
-            if full_prompt:
-                await self.tg.send_message(
-                    chat_id,
-                    f"📝 <b>Prompt FLUX completo ({bid} · v{active_v}):</b>\n<pre>{html.escape(full_prompt)}</pre>"
-                )
+            await self.send_keyframe_to_chat(chat_id, slug, bid, idx, total, img_path, beat_data)
 
         await self.video_pipeline.generate_all_keyframes(slug, on_keyframe_ready=on_keyframe_ready)
         await self.send_keyframe_summary(chat_id, slug)
+
+    async def send_keyframe_to_chat(
+        self,
+        chat_id: int,
+        slug: str,
+        bid: str,
+        idx: int,
+        total: int,
+        img_path: Path,
+        beat_data: Dict[str, Any],
+    ) -> bool:
+        v_data = self.video_pipeline.get_keyframe_versions(slug, bid)
+        v_count = len(v_data.get("versions", []))
+        active_v = v_data.get("active_version", 1)
+
+        full_narration = (beat_data.get("narration") or "").strip()
+        dur_sec = float(beat_data.get("duration_est_sec", 5.0) or 5.0)
+        anim_sec = 6 if dur_sec > 5.0 else 5
+        anim_desc = (beat_data.get("animation_summary") or beat_data.get("motion_type") or "Movimento sutil e literal da cena").strip()
+        full_caption = (
+            f"📸 <b>Fotograma Beat {idx}/{total}:</b> {html.escape(str(beat_data.get('title', bid)))}\n"
+            f"🗣️ <i>\"{html.escape(full_narration)}\"</i>\n"
+            f"🎞️ <b>Animação proposta (~{anim_sec}s):</b> {html.escape(anim_desc)}\n"
+            f"🏷️ <i>Versão Ativa: v{active_v}</i>"
+        )
+        narration_overflow = len(full_caption) > 1000
+        caption = (
+            f"📸 <b>Fotograma Beat {idx}/{total}:</b> {html.escape(str(beat_data.get('title', bid)))}\n"
+            f"🎞️ <b>Animação proposta (~{anim_sec}s):</b> {html.escape(anim_desc[:220])}\n"
+            f"🏷️ <i>Versão Ativa: v{active_v}</i>"
+            if narration_overflow else full_caption
+        )
+        buttons = [
+            {"text": "✅ Aprovar", "callback_data": self._cb("kf_approve", slug, bid)},
+            {"text": "🔄 Reroll", "callback_data": self._cb("kf_reroll", slug, bid)},
+            {"text": "✏️ Modificar", "callback_data": self._cb("kf_edit", slug, bid)}
+        ]
+        rows = [
+            buttons,
+            [{"text": "📝 Ver Prompt", "callback_data": self._cb("kf_show_prompt", slug, bid)}],
+        ]
+        if v_count > 1:
+            rows.append([{"text": f"⏮️ Versões Anteriores ({v_count} salvas)", "callback_data": self._cb("kf_versions", slug, bid)}])
+
+        photo_res = await self.tg.send_photo(chat_id, img_path, caption=caption, reply_markup={"inline_keyboard": rows})
+        if not photo_res:
+            logger.error(f"Failed to deliver keyframe photo {bid} ({img_path}) to chat {chat_id}")
+            await self.tg.send_message(
+                chat_id,
+                f"⚠️ Falha ao enviar a imagem de <b>{bid}</b> (<code>{img_path.name}</code>) no Telegram. "
+                f"Toque em <b>📩 Reenviar Fotogramas Pendentes</b> no resumo."
+            )
+            return False
+
+        if narration_overflow and full_narration:
+            await self.tg.send_message(
+                chat_id,
+                f"🗣️ <b>Locução completa ({bid}):</b>\n<i>\"{html.escape(full_narration)}\"</i>"
+            )
+        return True
 
     async def send_keyframe_summary(self, chat_id: int, slug: str):
         approved = self.approved_beats.get(slug, set())
@@ -405,11 +625,38 @@ class EditorialBotDaemon:
         rows = []
         if clips_ready >= total_beats:
             rows.append([{"text": "🎬 Renderizar Vídeo MP4 Final (Remotion)", "callback_data": self._cb("start_video_render", slug)}])
+        if len(approved) < total_beats:
+            rows.append([{"text": "📩 Reenviar Fotogramas Pendentes", "callback_data": self._cb("kf_resend_pending", slug)}])
         rows.append([{"text": "🔄 Reroll de Todos os Fotogramas", "callback_data": self._cb("kf_reroll_all", slug)}])
 
         await self.tg.send_message(chat_id, text, reply_markup={"inline_keyboard": rows})
 
+    async def handle_resend_pending_keyframes(self, chat_id: int, slug: str):
+        project_dir = PROJECTS_DIR / slug
+        beats_file = project_dir / "beats.json"
+        if not beats_file.exists():
+            await self.tg.send_message(chat_id, f"⚠️ <code>beats.json</code> não encontrado para <code>{slug}</code>.")
+            return
+        import json as _json
+        with open(beats_file, "r", encoding="utf-8") as _f:
+            beats = _json.load(_f).get("beats", [])
+        approved = self.approved_beats.get(slug, set())
+        sent_any = False
+        for idx, beat in enumerate(beats, 1):
+            bid = beat.get("id", f"beat-{idx:02d}")
+            if bid in approved:
+                continue
+            img_path = project_dir / "keyframes" / f"{bid}.png"
+            if img_path.exists():
+                await self.send_keyframe_to_chat(chat_id, slug, bid, idx, len(beats), img_path, beat)
+                sent_any = True
+        if not sent_any:
+            await self.tg.send_message(chat_id, f"ℹ️ Todos os fotogramas disponíveis de <code>{slug}</code> já estão aprovados.")
+
     async def handle_reroll_keyframe(self, chat_id: int, slug: str, bid: str, prompt_override: Optional[str] = None):
+        if slug in self.approved_beats:
+            self.approved_beats[slug].discard(bid)
+            self.agent.save_session(self)
         await self.tg.send_message(chat_id, f"🔄 <i>Regenerando fotograma no ComfyUI para <b>{bid}</b>...</i>")
         out_img = await self.video_pipeline.generate_single_keyframe(
             slug=slug,
@@ -536,17 +783,9 @@ class EditorialBotDaemon:
             kb_rows = [
                 [
                     {"text": "🚀 Publicar YT + IG", "callback_data": self._cb("approve_video", slug)},
-                    {"text": "📸 Publicar Instagram", "callback_data": self._cb("approve_instagram", slug)},
                 ],
-                [
-                    {"text": "✏️ Solicitar Ajuste", "callback_data": self._cb("modify_video", slug)}
-                ]
             ]
             if is_base:
-                kb_rows.append([
-                    {"text": "🇺🇸 Renderizar EN-US", "callback_data": self._cb("loc_render", slug, "en_us")},
-                    {"text": "🇲🇽 Renderizar ES-MX", "callback_data": self._cb("loc_render", slug, "es_mx")}
-                ])
                 kb_rows.append([{"text": "🌐 Renderizar EN-US + ES-MX", "callback_data": self._cb("loc_render", slug, "both")}])
             kb_rows.append([{"text": "📰 Nova Pauta", "callback_data": "cmd:fetch_news"}])
             markup = {"inline_keyboard": kb_rows}
@@ -714,7 +953,6 @@ class EditorialBotDaemon:
                     f"• Canal: {ch['flag']} <b>{result['channel_name']}</b> (<code>{result['channel_handle']}</code>)\n"
                     f"• Título: <b>{html.escape(result['title'])}</b>\n"
                     f"• Link: {result['url']}",
-                    reply_markup={"inline_keyboard": [[{"text": "📰 Nova Pauta", "callback_data": "cmd:fetch_news"}]]},
                 )
             except Exception as e:
                 logger.error(f"YouTube publish failed for {slug}: {e}", exc_info=True)
@@ -803,7 +1041,6 @@ class EditorialBotDaemon:
                     f"✅ <b>Reel publicado no Instagram!</b>\n"
                     f"• Conta: {acc['flag']} <b>{result['account_name']}</b> (<code>{result['account_handle']}</code>)\n"
                     f"• Link: {result['url']}",
-                    reply_markup={"inline_keyboard": [[{"text": "📰 Nova Pauta", "callback_data": "cmd:fetch_news"}]]},
                 )
             except Exception as e:
                 logger.error(f"Instagram publish failed for {slug}: {e}", exc_info=True)
@@ -1011,8 +1248,8 @@ class EditorialBotDaemon:
             await self.tg.answer_callback_query(cq_id, "Não autorizado", show_alert=True)
             return
 
-        if data == "cmd:fetch_news":
-            await self.tg.answer_callback_query(cq_id, "🔍 Buscando pautas em alta...")
+        if data in ("cmd:fetch_news", "cmd:more_news"):
+            await self.tg.answer_callback_query(cq_id, "🔍 Buscando pautas inéditas...")
             await self.handle_fetch_news(chat_id)
         elif data in ["cmd:comfy_status", "cmd:status_comfy"]:
             await self.tg.answer_callback_query(cq_id, "⚙️ Verificando status...")
@@ -1035,13 +1272,33 @@ class EditorialBotDaemon:
             topic_id = data.split(":", 1)[1]
             await self.handle_select_topic(chat_id, topic_id)
         elif data.startswith("sel_angle:"):
-            await self.tg.answer_callback_query(cq_id, "🎨 Enfoque escolhido! Gerando visuais...")
+            await self.tg.answer_callback_query(cq_id, "🎨 Enfoque escolhido! Gerando roteiro...")
             angle_id = data.split(":", 1)[1]
             await self.handle_select_angle(chat_id, angle_id)
         elif data.startswith("sel_vis:"):
-            await self.tg.answer_callback_query(cq_id, "📝 Visual selecionado! Gerando roteiro...")
+            await self.tg.answer_callback_query(cq_id, "🎨 Direção visual escolhida! Detalhando beats...")
             visual_id = data.split(":", 1)[1]
             await self.handle_select_visual(chat_id, visual_id)
+        elif data.startswith("approve_script_only:"):
+            await self.tg.answer_callback_query(cq_id, "✅ Roteiro aprovado! Gerando áudio e direções visuais...")
+            slug = self._resolve_slug(data.split(":", 1)[1])
+            await self.handle_approve_script_and_start_visuals(chat_id, slug)
+        elif data.startswith("approve_beat_vis:"):
+            parts = data.split(":")
+            slug, bid = self._resolve_slug(parts[1]), parts[2]
+            await self.tg.answer_callback_query(cq_id, f"✅ {bid} aprovado! Gerando fotograma...")
+            await self.handle_approve_single_beat_visual(chat_id, slug, bid)
+        elif data.startswith("edit_beat_vis:"):
+            parts = data.split(":")
+            slug, bid = self._resolve_slug(parts[1]), parts[2]
+            await self.tg.answer_callback_query(cq_id, f"✏️ Ajustar visual de {bid}")
+            self.active_project_slug = slug
+            self.editing_visual_beat_id = bid
+            self.current_state = "STAGE_3B_BEAT_EXPLANATIONS"
+            await self.tg.send_message(
+                chat_id,
+                f"✏️ Diga o que deseja ajustar na cena ou animação de <b>{html.escape(bid)}</b>:"
+            )
         elif data.startswith("approve_script:"):
             await self.tg.answer_callback_query(cq_id, "🚀 Roteiro aprovado! Iniciando produção...")
             slug = self._resolve_slug(data.split(":", 1)[1])
@@ -1083,16 +1340,38 @@ class EditorialBotDaemon:
             slug, bid = self._resolve_slug(parts[1]), parts[2]
             self.taste_engine.record_feedback(slug, "visual", "negative", f"Reroll solicitado para {bid}", f"Reroll solicitado para {bid}")
             await self.handle_reroll_keyframe(chat_id, slug, bid)
+        elif data.startswith("kf_reroll_all:"):
+            await self.tg.answer_callback_query(cq_id, "🔄 Regenerando todos os fotogramas...")
+            slug = self._resolve_slug(data.split(":", 1)[1])
+            self.approved_beats[slug] = set()
+            self.agent.save_session(self)
+            await self.handle_generate_keyframes(chat_id, slug)
         elif data.startswith("kf_versions:"):
             await self.tg.answer_callback_query(cq_id, "⏮️ Abrindo histórico de versões...")
             parts = data.split(":")
             slug, bid = self._resolve_slug(parts[1]), parts[2]
             await self.handle_show_keyframe_versions(chat_id, slug, bid)
+        elif data.startswith("kf_resend_pending:"):
+            await self.tg.answer_callback_query(cq_id, "📩 Reenviando fotogramas pendentes...")
+            slug = self._resolve_slug(data.split(":", 1)[1])
+            await self.handle_resend_pending_keyframes(chat_id, slug)
         elif data.startswith("kf_rollback:"):
             parts = data.split(":")
             slug, bid, v_num = self._resolve_slug(parts[1]), parts[2], int(parts[3])
             await self.tg.answer_callback_query(cq_id, f"⏮️ Revertendo para v{v_num}...")
             await self.handle_rollback_keyframe(chat_id, slug, bid, v_num)
+        elif data.startswith("kf_show_prompt:"):
+            await self.tg.answer_callback_query(cq_id, "📝 Carregando prompt completo...")
+            parts = data.split(":")
+            slug, bid = self._resolve_slug(parts[1]), parts[2]
+            full_prompt = self.video_pipeline.get_active_keyframe_prompt(slug, bid)
+            if full_prompt:
+                await self.tg.send_message(
+                    chat_id,
+                    f"📝 <b>Prompt FLUX completo ({html.escape(bid)}):</b>\n<pre>{html.escape(full_prompt)}</pre>"
+                )
+            else:
+                await self.tg.send_message(chat_id, f"ℹ️ Prompt não encontrado para <code>{html.escape(bid)}</code>.")
         elif data.startswith("kf_edit:"):
             await self.tg.answer_callback_query(cq_id, "🎨 Carregando prompt atual...")
             parts = data.split(":")
@@ -1219,18 +1498,16 @@ class EditorialBotDaemon:
             video_path = renders_dir / "final.mp4"
 
         if video_path.exists():
-            markup = {
-                "inline_keyboard": [
-                    [
-                        {"text": "🚀 Publicar YT + IG", "callback_data": self._cb("approve_video", slug)},
-                        {"text": "📸 Publicar Instagram", "callback_data": self._cb("approve_instagram", slug)},
-                    ],
-                    [
-                        {"text": "✏️ Solicitar Ajuste", "callback_data": self._cb("modify_video", slug)}
-                    ],
-                    [{"text": "📰 Ver Novas Pautas", "callback_data": "cmd:fetch_news"}]
-                ]
-            }
+            is_base = "/locales/" not in slug
+            kb_rows = [
+                [
+                    {"text": "🚀 Publicar YT + IG", "callback_data": self._cb("approve_video", slug)},
+                ],
+            ]
+            if is_base:
+                kb_rows.append([{"text": "🌐 Renderizar EN-US + ES-MX", "callback_data": self._cb("loc_render", slug, "both")}])
+            kb_rows.append([{"text": "📰 Ver Novas Pautas", "callback_data": "cmd:fetch_news"}])
+            markup = {"inline_keyboard": kb_rows}
             await self.tg.send_video(
                 chat_id,
                 video_path,

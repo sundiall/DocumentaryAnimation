@@ -11,6 +11,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional
 from .comfyui_client import ComfyUIClient
 from .config import PROJECTS_DIR, ROOT_DIR, SHARED_SCRIPTS_DIR, TOOLS_DIR
 from .geo_reference import generate_geopolitical_reference_map, geocode_place
+from .project_compiler import get_audio_duration_seconds
 
 logger = logging.getLogger("video_pipeline")
 
@@ -115,11 +116,10 @@ class VideoPipelineRunner:
 
         bg_color = beat_data.get("bg_color", "#1A1A1A")
         return (
-            f"A full-bleed 9:16 vertical tactile editorial paper illustration in Constructivist, Precisionist, and figurative, didactic Bauhaus style with recognizable real-world elements depicting {scene}. "
-            f"Crisp geometric paper cutouts, clean recognizable mechanical silhouettes, Constructivist diagonal axes, "
-            f"and didactic Bauhaus modular alignment with directional force vectors. "
-            f"Set against a solid flat {bg_color} paper background, illuminated by soft directional studio lighting "
-            f"casting realistic physical paper drop shadows. Minimal high-contrast editorial composition, "
+            f"A full-bleed 9:16 vertical tactile editorial paper-cut illustration depicting {scene}. "
+            f"Clean recognizable real-world shapes with crisp paper edges, set against a solid flat {bg_color} paper background, "
+            f"illuminated by soft directional studio lighting casting realistic physical paper drop shadows. "
+            f"Simple high-contrast didactic composition, "
             f"completely textless, numberless, and chart-free, no words, no letters, no digits, no numbers, no data charts, no typography, no labels, no watermarks."
         )
 
@@ -161,16 +161,50 @@ class VideoPipelineRunner:
         shutil.copy2(target_img, out_img)
 
         # Update active status in versions.json
+        restored_prompt = ""
         for v in v_data.get("versions", []):
             if v.get("version") == target_version:
                 v["status"] = "active"
+                restored_prompt = v.get("prompt", "")
             elif v.get("status") == "active":
                 v["status"] = "replaced"
         v_data["active_version"] = target_version
         self._save_versions(slug, beat_id, v_data)
 
+        self._invalidate_stale_clips(PROJECTS_DIR / slug, beat_id)
+        if restored_prompt and restored_prompt != "Original keyframe":
+            self._sync_beat_flux_prompt(PROJECTS_DIR / slug / "beats.json", beat_id, restored_prompt)
+
         logger.info(f"Rolled back {beat_id} in {slug} to version v{target_version}")
         return out_img
+
+    @staticmethod
+    def _invalidate_stale_clips(project_dir: Path, beat_id: str) -> None:
+        """Removes any previously generated MiniMax clips for beat_id when its keyframe changes."""
+        clips_dir = project_dir / "clips"
+        for suffix in (f"{beat_id}.mp4", f"{beat_id}_ramped.mp4"):
+            stale = clips_dir / suffix
+            if stale.exists():
+                try:
+                    stale.unlink()
+                    logger.info(f"Invalidated stale clip {stale} after keyframe update")
+                except Exception as exc:
+                    logger.warning(f"Could not remove stale clip {stale}: {exc}")
+
+    @staticmethod
+    def _sync_beat_flux_prompt(beats_file: Path, beat_id: str, prompt: str) -> None:
+        """Persists the active FLUX prompt onto the matching beat in beats.json."""
+        if not beats_file.exists() or not prompt:
+            return
+        try:
+            bdata = json.loads(beats_file.read_text(encoding="utf-8"))
+            for b in bdata.get("beats", []):
+                if b.get("id") == beat_id:
+                    b["flux_prompt"] = prompt
+                    break
+            beats_file.write_text(json.dumps(bdata, indent=2, ensure_ascii=False), encoding="utf-8")
+        except Exception as exc:
+            logger.warning(f"Could not sync flux_prompt for {beat_id}: {exc}")
 
     def get_keyframe_versions(self, slug: str, beat_id: str) -> Dict[str, Any]:
         return self._load_versions(slug, beat_id)
@@ -318,6 +352,8 @@ class VideoPipelineRunner:
             })
             v_data["active_version"] = new_version_num
             self._save_versions(slug, beat_id, v_data)
+            self._invalidate_stale_clips(project_dir, beat_id)
+            self._sync_beat_flux_prompt(beats_file, beat_id, prompt)
             return out_img
         return None
 
@@ -472,11 +508,19 @@ class VideoPipelineRunner:
                     sanitized_lines.append(line)
             minimax_prompt = "\n".join(sanitized_lines)
 
+        audio_mp3 = project_dir / "audio" / f"{beat_id}.mp3"
+        probed_sec = get_audio_duration_seconds(audio_mp3) if audio_mp3.exists() else 0.0
+        dialogue_sec = probed_sec if probed_sec > 0 else float(target_beat.get("duration_est_sec", 5.0) or 5.0)
+        # 6s (144 frames @ 24fps) when beat dialogue > 5s; otherwise 5.16s (124 frames @ 24fps)
+        target_length = 144 if dialogue_sec > 5.0 else 124
+        logger.info(f"MiniMax clip {slug}/{beat_id}: dialogue_sec={dialogue_sec:.2f}s -> length={target_length} frames")
+
         out_mp4 = project_dir / "clips" / f"{beat_id}.mp4"
         ok = await self.comfy_client.generate_minimax_clip(
             ref_image_path=ref_img,
             prompt_text=minimax_prompt,
             output_mp4=out_mp4,
+            length=target_length,
             on_progress=on_progress
         )
         if not ok:

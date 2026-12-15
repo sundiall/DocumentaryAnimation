@@ -43,6 +43,7 @@ aspect ratio {16:9|9:16}, 2k resolution.
 2. **Describe pieces with distinct drop shadows**: This produces tactile depth and gives video models distinct planes for realistic parallax.
 3. **One bold flat color per beat**: Cluttered or photographic backgrounds destroy cut-out silhouettes. The flat background acts as an editorial anchor.
 4. **Keep images 100% textless, numberless, and chart-free**: Even if the spoken script contains numbers or statistics, NEVER include numbers, text, labels, or data charts in FLUX or video prompts. All typography, numbers, and animated charts are rendered programmatically in Remotion.
+5. **Universal Didactic 1-Action + 5W Plain-Language Rule**: Regardless of visual style, simplify the beat's narration into one clear didactic scene. Identify the **single most important action** in the beat, describe it using the applicable **Who, What, How, When, Where** questions, and use **specific, common/everyday language** so image models interpret it reliably.
 5. **Didactic Beat Context & Action Alignment**: Every keyframe MUST be **figurative and didactic**, depicting recognizable real-world objects/actors that show the exact context of that beat's narration (never pure abstract geometry or unprompted regional motifs). Every video/motion prompt MUST animate the **main causal action** described in that beat's narration rather than generic ambient drift alone.
 
 ---

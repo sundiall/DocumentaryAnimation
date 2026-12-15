@@ -6,7 +6,7 @@ description: Master pipeline to direct, scaffold, and assemble Vox-style editori
 # Vox Documentary Director
 
 Orchestrates end-to-end production of Vox-style animated documentary shorts:
-1. Narrative Architecture & Beat Sheet (`beats.json`)
+1. Narrative Architecture & Beat Sheet (`beats.json`) — **Universal Didactic Rule**: regardless of visual style, every beat must simplify its narrative into a clear visual by (a) identifying the **single most important action**, (b) describing it with **Who, What, How, When, Where**, and (c) using **specific, common everyday language** in prompts.
 2. Visual Collage Keyframes (Text-to-Image with 5-part prompt structure)
 3. Motion & Animation (AI poster-to-video, Remotion code graphics, Ken Burns)
 4. Sound Design & Voiceover (`edge-tts` narration, paper/marker SFX, ducked BGM)

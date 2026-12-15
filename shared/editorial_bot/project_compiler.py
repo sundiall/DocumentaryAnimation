@@ -103,9 +103,39 @@ def extract_concept_pills(beat: Dict[str, Any]) -> List[str]:
     return pills[:3]
 
 
+MAX_SUBTITLE_CHARS = 68  # Guarantees max 2 lines at 42px bold inside 896px container
+
+
+def _wrap_phrase_to_max_chars(text: str, max_chars: int = MAX_SUBTITLE_CHARS) -> List[str]:
+    """Splits a long phrase at word boundaries into balanced chunks <= max_chars."""
+    text = text.strip()
+    if len(text) <= max_chars:
+        return [text] if text else []
+
+    words = text.split()
+    num_chunks = max(2, (len(text) + max_chars - 1) // max_chars)
+    target_len = min(max_chars, (len(text) + num_chunks - 1) // num_chunks + 4)
+
+    chunks: List[str] = []
+    curr = ""
+    for w in words:
+        candidate = f"{curr} {w}".strip() if curr else w
+        if len(candidate) <= target_len or (not curr and len(w) <= max_chars):
+            curr = candidate
+        elif curr and len(f"{curr} {w}") <= max_chars and len(chunks) == num_chunks - 1:
+            curr = f"{curr} {w}"
+        else:
+            if curr:
+                chunks.append(curr)
+            curr = w
+    if curr:
+        chunks.append(curr)
+    return chunks
+
+
 def build_subtitle_segments(narration: str, total_audio_frames: int, beat_duration: int) -> List[Dict[str, Any]]:
     """
-    Segments narration into clean phrases/sentences and assigns proportional frame ranges.
+    Segments narration into short <=2-line phrases (<=68 chars) and assigns proportional frame ranges.
     Prevents giant static blocks of text and synchronizes subtitles with audio.
     """
     if not narration:
@@ -116,36 +146,37 @@ def build_subtitle_segments(narration: str, total_audio_frames: int, beat_durati
 
     # Split by strong sentence boundaries (. ! ?)
     raw_sentences = re.split(r'(?<=[.!?])\s+', clean)
-    phrases = []
+    phrases: List[str] = []
 
     for s in raw_sentences:
         s = s.strip()
         if not s:
             continue
-        # Split very long sentences (>80 chars) at natural commas or dashes
-        if len(s) > 80 and ("," in s or ";" in s or "—" in s or " - " in s):
-            parts = re.split(r'(?<=[,;])\s+|(?<=\s—\s)|(?<=\s-\s)', s)
-            curr = ""
-            for p in parts:
-                p = p.strip()
-                if not p:
-                    continue
-                if len(curr) + len(p) + 1 <= 75:
-                    curr = f"{curr} {p}".strip()
-                else:
-                    if curr:
-                        phrases.append(curr)
-                    curr = p
-            if curr:
-                phrases.append(curr)
-        else:
+        if len(s) <= MAX_SUBTITLE_CHARS:
             phrases.append(s)
+            continue
+
+        # Split long sentences at natural commas or dashes first
+        parts = re.split(r'(?<=[,;])\s+|(?<=\s—\s)|(?<=\s-\s)', s)
+        curr = ""
+        for p in parts:
+            p = p.strip()
+            if not p:
+                continue
+            if curr and len(curr) + len(p) + 1 <= MAX_SUBTITLE_CHARS:
+                curr = f"{curr} {p}".strip()
+            else:
+                if curr:
+                    phrases.extend(_wrap_phrase_to_max_chars(curr))
+                curr = p
+        if curr:
+            phrases.extend(_wrap_phrase_to_max_chars(curr))
 
     if not phrases:
-        phrases = [clean]
+        phrases = _wrap_phrase_to_max_chars(clean) or [clean]
 
     # Calculate proportional frames based on character count
-    total_chars = sum(len(p) for p in phrases)
+    total_chars = max(1, sum(len(p) for p in phrases))
     segments = []
     current_f = 0
 
@@ -153,7 +184,7 @@ def build_subtitle_segments(narration: str, total_audio_frames: int, beat_durati
         if idx == len(phrases) - 1:
             end_f = beat_duration
         else:
-            seg_len = max(25, int(round((len(p) / total_chars) * total_audio_frames)))
+            seg_len = max(18, int(round((len(p) / total_chars) * total_audio_frames)))
             end_f = min(current_f + seg_len, beat_duration - 15)
 
         segments.append({

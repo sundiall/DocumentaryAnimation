@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import logging
 import os
@@ -479,7 +480,8 @@ class ComfyUIClient:
 
         comfy_input = COMFYUI_DIR / "input"
         comfy_input.mkdir(parents=True, exist_ok=True)
-        unique_ref_name = f"{output_mp4.parent.parent.name}_{ref_image_path.name}"
+        img_hash = hashlib.md5(ref_image_path.read_bytes()).hexdigest()[:8]
+        unique_ref_name = f"{output_mp4.parent.parent.name}_{ref_image_path.stem}_{img_hash}{ref_image_path.suffix}"
         shutil.copy2(ref_image_path, comfy_input / unique_ref_name)
 
         workflow = self.build_minimax_fewstep_workflow(

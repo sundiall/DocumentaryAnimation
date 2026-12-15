@@ -5,6 +5,7 @@
 *.key
 shared/credentials/
 shared/preferences/user_taste_profile.json
+shared/preferences/projects_training_archive.json
 
 # Python
 __pycache__/
@@ -60,3 +61,9 @@ projects/261203_tech-criptografia-ameaca-ia/
 projects/261204_sci-ia-combate-cancer/
 projects/261207_ltimo-alerta-dos-eua-sobre/
 projects/261208_tech-pombos-implantes-cerebrais/
+projects/261209_ia-risco-infarto/
+projects/261209_tech-neuralese-ias/
+projects/261210_tech-neuralese-ia/
+projects/261211_ia-apocalipse-hacker/
+projects/261214_tech-neuronio-chip-ia-biologica/
+projects/261215_tech-ia-falida-venda-chats/

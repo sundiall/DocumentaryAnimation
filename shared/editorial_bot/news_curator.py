@@ -15,8 +15,13 @@ from .config import GEMINI_MODEL
 
 logger = logging.getLogger("news_curator")
 
-# Authoritative feeds covering Brazil and Global Science, Tech, and Health
+# Authoritative feeds covering Brazil and Major World Events (Geopolitics, Economy, Science, Tech, Health)
 FEEDS = [
+    {
+        "name": "Google Notícias Brasil (Mundo)",
+        "url": "https://news.google.com/rss/topics/CAAqJggKIiBDQkFTRWdvSUwyMHZNRGx1YlY4U0FtVnVHZ0pMVWlnQVAB?hl=pt-BR&gl=BR&ceid=BR:pt-419",
+        "region": "Brasil/Mundo"
+    },
     {
         "name": "Google Notícias Brasil (Ciência)",
         "url": "https://news.google.com/rss/topics/CAAqJggKIiBDQkFTRWdvSUwyMHZNRGRqTVhZU0FtVnVHZ0pMVWlnQVAB?hl=pt-BR&gl=BR&ceid=BR:pt-419",
@@ -28,13 +33,43 @@ FEEDS = [
         "region": "Brasil"
     },
     {
+        "name": "Google Notícias Brasil (Economia)",
+        "url": "https://news.google.com/rss/topics/CAAqJggKIiBDQkFTRWdvSUwyMHZNRGx6TVdZU0FtVnVHZ0pMVWlnQVAB?hl=pt-BR&gl=BR&ceid=BR:pt-419",
+        "region": "Brasil/Mundo"
+    },
+    {
         "name": "BBC Brasil",
         "url": "https://feeds.bbci.co.uk/portuguese/rss.xml",
-        "region": "Brasil"
+        "region": "Brasil/Mundo"
+    },
+    {
+        "name": "BBC News (World)",
+        "url": "https://feeds.bbci.co.uk/news/world/rss.xml",
+        "region": "Global"
     },
     {
         "name": "BBC News (Science & Environment)",
         "url": "https://feeds.bbci.co.uk/news/science_and_environment/rss.xml",
+        "region": "Global"
+    },
+    {
+        "name": "BBC News (Technology)",
+        "url": "https://feeds.bbci.co.uk/news/technology/rss.xml",
+        "region": "Global"
+    },
+    {
+        "name": "Google News (World)",
+        "url": "https://news.google.com/rss/topics/CAAqJggKIiBDQkFTRWdvSUwyMHZNRGx1YlY4U0FtVnVHZ0pWVXlnQVAB?hl=en-US&gl=US&ceid=US:en",
+        "region": "Global"
+    },
+    {
+        "name": "The Guardian (World)",
+        "url": "https://www.theguardian.com/world/rss",
+        "region": "Global"
+    },
+    {
+        "name": "NPR News (World & Science)",
+        "url": "https://feeds.npr.org/1004/rss.xml",
         "region": "Global"
     }
 ]
@@ -52,7 +87,7 @@ class NewsCurator:
 
     async def fetch_real_news(
         self,
-        max_items_per_feed: int = 8,
+        max_items_per_feed: int = 12,
         on_progress: Optional[Callable[[str], Awaitable[None]]] = None,
     ) -> List[Dict[str, Any]]:
         all_items = []
@@ -98,32 +133,60 @@ class NewsCurator:
     async def get_yesterday_news_proposals(
         self,
         on_progress: Optional[Callable[[str], Awaitable[None]]] = None,
+        excluded_titles: Optional[List[str]] = None,
     ) -> List[Dict[str, Any]]:
         """
-        Fase 1: Investiga notícias recentes e retorna apenas Título, Resumo e Estatísticas de Viralidade em Português.
+        Fase 1: Investiga notícias recentes (Brasil e principais eventos mundiais) e retorna
+        apenas Título, Resumo e Estatísticas de Viralidade em Português, evitando temas já sugeridos.
         """
         news_items = await self.fetch_real_news(on_progress=on_progress)
 
+        excluded_norm = [t.strip().lower() for t in (excluded_titles or []) if t and t.strip()]
+        seen_keys = set()
+        filtered_items = []
+        for item in news_items:
+            t_low = item.get("title", "").strip().lower()
+            if not t_low or t_low in seen_keys:
+                continue
+            # Filter out items whose title matches or strongly overlaps any previously rejected/shown title
+            if any(ex in t_low or t_low in ex for ex in excluded_norm):
+                continue
+            seen_keys.add(t_low)
+            filtered_items.append(item)
+
+        pool = filtered_items if len(filtered_items) >= 6 else news_items
+        # Interleave feeds/regions so Gemini sees diverse world + Brazil + science/tech stories
+        pool_slice = pool[:50]
+
         if on_progress:
             await on_progress(
-                f"📰 <b>[2/2] {len(news_items)} notícias coletadas!</b>\n"
-                f"🤖 Analisando com <code>{GEMINI_MODEL}</code> para selecionar as 3 pautas com maior potencial viral...\n"
+                f"📰 <b>[2/2] {len(news_items)} notícias coletadas ({len(pool_slice)} inéditas analisadas)!</b>\n"
+                f"🤖 Analisando com <code>{GEMINI_MODEL}</code> para selecionar 3 pautas inéditas com maior potencial viral...\n"
                 f"<i>Isso leva ~20–35 segundos...</i>"
             )
 
+        excluded_block = ""
+        if excluded_norm:
+            excluded_block = (
+                "\nTEMAS JÁ SUGERIDOS ANTERIORMENTE (PROIBIDO REPETIR OU TRAZER VARIAÇÕES DESTES MESMOS ASSUNTOS):\n"
+                + "\n".join(f"- {t}" for t in (excluded_titles or []))
+                + "\n"
+            )
+
         prompt = f"""Você é o Curador Editorial de notícias para vídeos curtos explicativos (Reels/TikTok/Shorts).
-Abaixo estão notícias reais e recentes (priorizando Brasil e acontecimentos globais de ciência, tecnologia e saúde):
+Abaixo estão notícias reais e recentes cobrindo os principais eventos mundiais, geopolítica, economia, ciência, tecnologia, saúde e Brasil:
 
-{json.dumps(news_items[:22], indent=2, ensure_ascii=False)}
-
+{json.dumps(pool_slice, indent=2, ensure_ascii=False)}
+{excluded_block}
 Sua tarefa nesta PRIMEIRA FASE:
-1. Selecione as 3 notícias com maior potencial de engajamento que se beneficiam de uma explicação científica/tecnológica.
-2. Para CADA uma, produza estritamente em PORTUGUÊS (Brasil):
+1. Selecione 3 notícias INÉDITAS e DISTINTAS entre si com maior potencial de engajamento que se beneficiam de uma explicação clara e didática (incluindo grandes eventos mundiais, tecnologia, ciência, economia ou saúde).
+2. NUNCA repita notícias ou assuntos listados na seção de temas já sugeridos anteriormente.
+3. Para CADA uma, produza estritamente em PORTUGUÊS (Brasil):
    - "id": "topic_1", "topic_2", "topic_3"
-   - "slug": slug curto em minúsculas (ex: "sci-novo-sensor")
+   - "slug": slug curto em minúsculas (ex: "world-crise-energia")
    - "title": Título claro, direto e atraente da notícia em português
    - "summary": Resumo conciso dos fatos (2 a 3 frases no máximo)
-   - "viral_stats": Métricas e dados objetivos de viralidade / repercussão (ex: "Em alta nas buscas do Google Brasil (+10k pesquisas), destaque principal no G1 e alta repercussão em comunidades de saúde")
+   - "viral_stats": Métricas e dados objetivos de viralidade / repercussão (ex: "Destaque global na BBC/Reuters e alta busca sobre impacto econômico")
    - "source_link": Link original da notícia
 
 NÃO inclua propostas de visual nem mecânicas de roteiro ainda. Apenas Título, Resumo e Estatísticas de Viralidade.
@@ -151,7 +214,7 @@ Retorne ESTRITAMENTE um JSON array com os 3 objetos."""
         """
         date_str = (datetime.date.today() - datetime.timedelta(days=1)).strftime("%d/%m/%Y")
         text = f"📰 <b>Pautas em Alta ({date_str})</b>\n"
-        text += "<i>Notícias de ciência, tecnologia e saúde com maior repercussão:</i>\n\n"
+        text += "<i>Principais eventos mundiais, ciência, tecnologia, economia e saúde:</i>\n\n"
 
         buttons_row = []
         for i, p in enumerate(proposals, 1):
@@ -162,9 +225,14 @@ Retorne ESTRITAMENTE um JSON array com os 3 objetos."""
             # O botão contém APENAS o número
             buttons_row.append({"text": str(i), "callback_data": f"sel_topic:{p['id']}"})
 
-        text += "👉 <i>Selecione o número do tema desejado abaixo para definir o enfoque editorial:</i>"
+        text += "👉 <i>Selecione o número do tema desejado abaixo, ou peça mais notícias:</i>"
 
         return {
             "text": text,
-            "reply_markup": {"inline_keyboard": [buttons_row]}
+            "reply_markup": {
+                "inline_keyboard": [
+                    buttons_row,
+                    [{"text": "🔄 Mais Notícias (Outras Pautas)", "callback_data": "cmd:more_news"}],
+                ]
+            }
         }

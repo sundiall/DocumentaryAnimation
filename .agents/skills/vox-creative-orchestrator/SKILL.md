@@ -83,7 +83,7 @@ MIXING RULES:
 ## 3. Orchestration Workflow
 
 When starting or refactoring a documentary beat:
-1. **Pass 1: Beat Sheet (`beats.json`)**: Segment the narrative into 4–6s shots. Never exceed 7s per shot. Alternate Wide shot (`title: true`) with Detail shot (`title: false`).
-2. **Pass 2: Visual Layer**: Apply the 5-part Collage formula for B-roll or the Cutout Sticker formula for subjects.
+1. **Pass 1: Beat Sheet (`beats.json`) & Didactic 5W Simplification**: Segment the narrative into 4–6s shots. Never exceed 7s per shot. Alternate Wide shot (`title: true`) with Detail shot (`title: false`). Regardless of visual style, **every beat must be didactic**: simplify the narration into one clear visual by (a) identifying the **single most important action** in the beat, (b) describing it with the applicable **Who, What, How, When, Where** questions, and (c) writing prompts in **specific, common everyday language** so image/video models interpret them accurately.
+2. **Pass 2: Visual Layer**: Apply the 5-part Collage formula for B-roll or the Cutout Sticker formula for subjects, keeping the single-action 5W plain-language description as the core scene.
 3. **Pass 3: Motion & Graphics**: Apply `animated-infographic` static-first layout, `FLOATING_PAPER_SHADOW`, and zero hidden animations behind transitions.
 4. **Pass 4: Soundscape**: Pair with tailored instrumental BGM and synchronized tactile SFX.

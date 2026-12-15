@@ -957,6 +957,333 @@ class TestEditorialBotRegressions(unittest.TestCase):
                 self.assertEqual(en_data["creation_date"], "DEC 01, 2026")
                 self.assertEqual(es_data["creation_date"], "01 DIC 2026")
 
+    def test_28_select_angle_generates_script_before_visuals(self):
+        """handle_select_angle must generate the fixed 5-beat script first, then propose 3 visuals mapped to it."""
+        from shared.editorial_bot import bot as bot_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_root = Path(tmp)
+            slug = "261210_script-first"
+            with patch.object(bot_mod, "PROJECTS_DIR", proj_root):
+                b = bot_mod.EditorialBotDaemon.__new__(bot_mod.EditorialBotDaemon)
+                b.active_topic = {"id": "t1", "slug": slug, "title": "Tema"}
+                b.active_project_slug = slug
+                b.current_angles = {"a1": {"id": "a1", "title": "Enfoque 1", "focus": "Foco"}}
+                b.current_visuals = {}
+                b.approved_beats = {}
+                b.agent = MagicMock()
+                b.tg = MagicMock()
+                b.tg.send_message = AsyncMock(return_value={"message_id": 1})
+                b.send_script_result = AsyncMock()
+
+                call_order = []
+
+                async def fake_gen_script(**kwargs):
+                    call_order.append(("script", kwargs.get("visual")))
+                    return {
+                        "slug": slug,
+                        "telegram_messages": ["Roteiro"],
+                        "markup": None,
+                        "beats": [{"id": "beat-01", "title": "B1", "narration": "Texto 1"}],
+                    }
+
+                async def fake_gen_visuals(topic, angle, beats_brief=None):
+                    call_order.append(("visuals", beats_brief))
+                    return [{"id": "visual_1", "title": "V1", "aesthetic": "A1", "beats_preview": []}]
+
+                b.researcher = MagicMock()
+                b.researcher.generate_beats_and_script = AsyncMock(side_effect=fake_gen_script)
+                b.researcher.generate_visual_options = AsyncMock(side_effect=fake_gen_visuals)
+
+                asyncio.run(b.handle_select_angle(123, "a1"))
+
+                self.assertEqual(call_order[0], ("script", None))
+                self.assertEqual(call_order[1][0], "visuals")
+                self.assertEqual(call_order[1][1], [{"id": "beat-01", "title": "B1", "narration": "Texto 1"}])
+                b.send_script_result.assert_awaited_once()
+                self.assertEqual(b.current_state, "STAGE_3_VISUALS")
+
+    def test_29_modified_keyframe_invalidates_stale_clip_and_busts_comfy_cache(self):
+        """Rerolling a keyframe must delete stale clips, sync beats.json flux_prompt, and use hashed ComfyUI input names."""
+        from shared.editorial_bot import video_pipeline as vp_mod
+        from shared.editorial_bot import comfyui_client as cc_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_root = Path(tmp) / "projects"
+            comfy_dir = Path(tmp) / "comfy"
+            slug = "261210_kf-sync"
+            pdir = proj_root / slug
+            (pdir / "keyframes").mkdir(parents=True)
+            (pdir / "clips").mkdir(parents=True)
+            (pdir / "keyframes" / "beat-01.png").write_bytes(b"v1-bytes")
+            (pdir / "clips" / "beat-01.mp4").write_bytes(b"stale-clip")
+            (pdir / "beats.json").write_text(json.dumps({
+                "beats": [{"id": "beat-01", "scene_description": "old scene", "flux_prompt": "old prompt"}]
+            }), encoding="utf-8")
+
+            with patch.object(vp_mod, "PROJECTS_DIR", proj_root), patch.object(cc_mod, "COMFYUI_DIR", comfy_dir):
+                vp = vp_mod.VideoPipelineRunner.__new__(vp_mod.VideoPipelineRunner)
+                vp.comfy_client = MagicMock()
+
+                async def fake_gen_img(prompt, output_file, **kwargs):
+                    output_file.write_bytes(b"v2-modified-bytes")
+                    return True
+
+                vp.comfy_client.generate_image = AsyncMock(side_effect=fake_gen_img)
+                vp._resolve_geo_reference = AsyncMock(return_value=None)
+
+                out = asyncio.run(vp.generate_single_keyframe(slug, "beat-01", prompt_override="full-bleed 9:16 modified paper scene"))
+                self.assertTrue(out and out.exists())
+                self.assertFalse((pdir / "clips" / "beat-01.mp4").exists())
+                updated_beats = json.loads((pdir / "beats.json").read_text(encoding="utf-8"))
+                self.assertIn("modified paper scene", updated_beats["beats"][0]["flux_prompt"])
+
+                # Verify ComfyUIClient uses a content-hashed input filename
+                import hashlib
+                expected_hash = hashlib.md5(b"v2-modified-bytes").hexdigest()[:8]
+                cc = cc_mod.ComfyUIClient("http://127.0.0.1:8188")
+                cc.ensure_running = AsyncMock(return_value=True)
+                mock_client = MagicMock()
+                mock_client.post = AsyncMock(return_value=MagicMock(status_code=500, text="stop"))
+                mock_cm = MagicMock()
+                mock_cm.__aenter__ = AsyncMock(return_value=mock_client)
+                mock_cm.__aexit__ = AsyncMock(return_value=False)
+                with patch.object(cc_mod.httpx, "AsyncClient", return_value=mock_cm):
+                    asyncio.run(cc.generate_minimax_clip(out, "prompt", pdir / "clips" / "beat-01.mp4"))
+                copied_files = [p.name for p in (comfy_dir / "input").glob("*.png")]
+                self.assertEqual(copied_files, [f"{slug}_beat-01_{expected_hash}.png"])
+
+    def test_30_update_minimax_prompt_passes_flux_prompt_and_keyframe_image(self):
+        """update_minimax_prompt_and_animate must pass active flux_prompt, beat context, and <Picture 1> image."""
+        from shared.editorial_bot import agent_brain as ab_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_root = Path(tmp)
+            slug = "261210_mm-ctx"
+            pdir = proj_root / slug
+            (pdir / "keyframes").mkdir(parents=True)
+            (pdir / "keyframes" / "beat-01.png").write_bytes(b"png-data")
+            (pdir / "beats.json").write_text(json.dumps({
+                "beats": [{
+                    "id": "beat-01",
+                    "title": "Titulo 1",
+                    "narration": "Locucao 1",
+                    "scene_description": "Cena 1",
+                    "minimax_prompt": "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\nintegrated_multimodal_description: [Shot 1] old\noverall_soundscape: N/A\nnon_diegetic_music: N/A",
+                }]
+            }), encoding="utf-8")
+
+            with patch.object(ab_mod, "PROJECTS_DIR", proj_root):
+                bot = MagicMock()
+                bot.active_project_slug = slug
+                bot.tg = MagicMock()
+                bot.tg.send_message = AsyncMock()
+                bot.video_pipeline = MagicMock()
+                bot.video_pipeline.get_active_keyframe_prompt.return_value = "ACTIVE FLUX PROMPT"
+                bot.video_pipeline.get_keyframe_versions.return_value = {"active_version": 2, "versions": [{"version": 1, "prompt": "OLD FLUX PROMPT"}, {"version": 2, "prompt": "ACTIVE FLUX PROMPT"}]}
+                bot.researcher = MagicMock()
+                bot.researcher.modify_minimax_prompt = AsyncMock(return_value="For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\nintegrated_multimodal_description: [Shot 1] updated\noverall_soundscape: N/A\nnon_diegetic_music: N/A")
+
+                brain = ab_mod.EditorialAgentBrain.__new__(ab_mod.EditorialAgentBrain)
+                brain.history = []
+                asyncio.run(brain._dispatch_tool(123, "update_minimax_prompt_and_animate", {"beat_id": "beat-01", "motion_instruction": "move hand left", "reanimate_now": False}, bot))
+
+                kwargs = bot.researcher.modify_minimax_prompt.call_args.kwargs
+                self.assertEqual(kwargs["flux_prompt"], "ACTIVE FLUX PROMPT")
+                self.assertEqual(kwargs["previous_flux_prompt"], "OLD FLUX PROMPT")
+                self.assertEqual(kwargs["beat_context"]["title"], "Titulo 1")
+                self.assertEqual(kwargs["keyframe_image_path"], pdir / "keyframes" / "beat-01.png")
+
+    def test_31_sources_block_rejects_generic_homepages_and_includes_article_url(self):
+        """Social captions must drop generic root homepages and keep real specific article URLs."""
+        from shared.editorial_bot import youtube_publisher as yp_mod
+
+        beats_data = {
+            "source_url": "https://g1.globo.com/ciencia/noticia/2026/12/10/descoberta-real.ghtml",
+            "sources": [
+                "🏛️ NASA — https://www.nasa.gov/",
+                "🔬 Nature — https://www.nature.com/articles/d41586-026-00001-x",
+                "🏛️ Generico — dominio.org",
+            ],
+        }
+        with patch.object(yp_mod, "_probe_url_sync", side_effect=lambda u: u):
+            block = asyncio.run(yp_mod._build_verified_sources_block(beats_data, "es_mx"))
+
+        self.assertIn("https://g1.globo.com/ciencia/noticia/2026/12/10/descoberta-real.ghtml", block)
+        self.assertIn("https://www.nature.com/articles/d41586-026-00001-x", block)
+        self.assertNotIn("https://www.nasa.gov/", block)
+        self.assertNotIn("dominio.org", block)
+
+    def test_32_news_curator_expands_world_feeds_and_excludes_seen_titles(self):
+        """NewsCurator must cover global world events, filter excluded titles, and include a More News button."""
+        from shared.editorial_bot.news_curator import FEEDS, NewsCurator
+
+        self.assertGreaterEqual(len(FEEDS), 8)
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}):
+            curator = NewsCurator()
+        fake_news = [
+            {"title": "Old Seen Crisis In Europe", "snippet": "...", "source": "BBC", "region": "Global", "pubDate": "", "link": "https://a"},
+            {"title": "Fresh Global Energy Breakthrough", "snippet": "...", "source": "Reuters", "region": "Global", "pubDate": "", "link": "https://b"},
+            {"title": "New Ocean Cable Treaty Signed", "snippet": "...", "source": "BBC", "region": "Global", "pubDate": "", "link": "https://c"},
+            {"title": "Major Grid Battery Rollout", "snippet": "...", "source": "NPR", "region": "Global", "pubDate": "", "link": "https://d"},
+            {"title": "New Satellite Launch Confirmed", "snippet": "...", "source": "BBC", "region": "Global", "pubDate": "", "link": "https://e"},
+            {"title": "Quantum Chip Fabrication Test", "snippet": "...", "source": "BBC", "region": "Global", "pubDate": "", "link": "https://f"},
+            {"title": "Deep Sea Mining Moratorium Vote", "snippet": "...", "source": "Guardian", "region": "Global", "pubDate": "", "link": "https://g"},
+        ]
+        curator.fetch_real_news = AsyncMock(return_value=fake_news)
+        fake_resp = MagicMock()
+        fake_resp.text = json.dumps([
+            {"id": "topic_1", "slug": "world-energy", "title": "Fresh Global Energy Breakthrough", "summary": "S1", "viral_stats": "V1", "source_link": "https://b"},
+            {"id": "topic_2", "slug": "world-cable", "title": "New Ocean Cable Treaty Signed", "summary": "S2", "viral_stats": "V2", "source_link": "https://c"},
+            {"id": "topic_3", "slug": "world-grid", "title": "Major Grid Battery Rollout", "summary": "S3", "viral_stats": "V3", "source_link": "https://d"},
+        ])
+        curator.gemini_client = MagicMock()
+        curator.gemini_client.models.generate_content.return_value = fake_resp
+
+        props = asyncio.run(curator.get_yesterday_news_proposals(excluded_titles=["Old Seen Crisis In Europe"]))
+        self.assertEqual(len(props), 3)
+        prompt_sent = curator.gemini_client.models.generate_content.call_args.kwargs["contents"]
+        self.assertIn("Old Seen Crisis In Europe", prompt_sent)
+        self.assertNotIn('"title": "Old Seen Crisis In Europe"', prompt_sent)
+
+        msg = curator.format_proposals_message(props)
+        callbacks = [btn["callback_data"] for row in msg["reply_markup"]["inline_keyboard"] for btn in row]
+        self.assertIn("cmd:more_news", callbacks)
+
+    def test_33_script_approval_gates_parallel_audio_and_general_visuals(self):
+        """Approving script must trigger audio + general-only visual directions in parallel."""
+        from shared.editorial_bot.bot import EditorialBotDaemon
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_projects = Path(tmp)
+            slug = "261215_test-flow"
+            pdir = tmp_projects / slug
+            (pdir / "audio").mkdir(parents=True)
+            (pdir / "beats.json").write_text(json.dumps({
+                "title": "Tema Teste",
+                "beats": [{"id": "beat-01", "title": "B1", "narration": "Texto 1", "duration_est_sec": 6.0}],
+            }), encoding="utf-8")
+
+            with patch("shared.editorial_bot.bot.PROJECTS_DIR", tmp_projects), \
+                 patch("shared.editorial_bot.agent_brain.SESSION_FILE", Path(tmp) / "sess.json"):
+                bot = EditorialBotDaemon()
+                bot.active_topic = {"slug": slug, "title": "Tema Teste"}
+                bot.active_angle = {"id": "angle_1", "title": "Angulo", "focus": "Foco"}
+                bot.tg = MagicMock()
+                bot.tg.send_message = AsyncMock(return_value={"message_id": 1})
+                bot.tg.send_audio = AsyncMock(return_value={"message_id": 2})
+                bot.video_pipeline.generate_voiceover = AsyncMock(return_value=True)
+                bot.video_pipeline.build_full_narration_mp3 = AsyncMock(return_value=None)
+                bot.researcher.generate_visual_options = AsyncMock(return_value=[
+                    {"id": "visual_1", "title": "V1", "aesthetic": "Estetica 1", "palette": "Azul"},
+                    {"id": "visual_2", "title": "V2", "aesthetic": "Estetica 2", "palette": "Verde"},
+                    {"id": "visual_3", "title": "V3", "aesthetic": "Estetica 3", "palette": "Cinza"},
+                ])
+
+                asyncio.run(bot.handle_approve_script_and_start_visuals(123, slug))
+                bot.video_pipeline.generate_voiceover.assert_awaited_once_with(slug)
+                bot.researcher.generate_visual_options.assert_awaited_once()
+                self.assertTrue(bot.researcher.generate_visual_options.call_args.kwargs.get("general_only"))
+                self.assertEqual(bot.current_state, "STAGE_3_VISUALS")
+
+    def test_34_beat_visual_approval_triggers_single_keyframe_and_hides_prompt(self):
+        """Keyframes must show animation summary, hide full prompt by default, and expose kf_show_prompt button."""
+        from shared.editorial_bot.bot import EditorialBotDaemon
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_projects = Path(tmp)
+            slug = "261215_test-kf"
+            pdir = tmp_projects / slug
+            (pdir / "keyframes").mkdir(parents=True)
+            img = pdir / "keyframes" / "beat-01.png"
+            img.write_bytes(b"fake-png")
+            (pdir / "beats.json").write_text(json.dumps({
+                "beats": [{
+                    "id": "beat-01",
+                    "title": "Beat Um",
+                    "narration": "Narracao do beat um.",
+                    "duration_est_sec": 7.0,
+                    "animation_summary": "A mao segura o contrato sobre a mesa enquanto a luz pisca.",
+                    "flux_prompt": "SECRET FULL FLUX PROMPT",
+                }],
+            }), encoding="utf-8")
+
+            with patch("shared.editorial_bot.bot.PROJECTS_DIR", tmp_projects), \
+                 patch("shared.editorial_bot.agent_brain.SESSION_FILE", Path(tmp) / "sess.json"):
+                bot = EditorialBotDaemon()
+                bot.tg = MagicMock()
+                bot.tg.send_photo = AsyncMock(return_value={"message_id": 10})
+                bot.tg.send_message = AsyncMock(return_value={"message_id": 11})
+
+                ok = asyncio.run(bot.send_keyframe_to_chat(123, slug, "beat-01", 1, 5, img, {
+                    "id": "beat-01",
+                    "title": "Beat Um",
+                    "narration": "Narracao do beat um.",
+                    "duration_est_sec": 7.0,
+                    "animation_summary": "A mao segura o contrato sobre a mesa enquanto a luz pisca.",
+                }))
+                self.assertTrue(ok)
+                caption = bot.tg.send_photo.call_args.kwargs["caption"]
+                markup = bot.tg.send_photo.call_args.kwargs["reply_markup"]
+                self.assertIn("Animação proposta (~6s):", caption)
+                callbacks = [btn["callback_data"] for row in markup["inline_keyboard"] for btn in row]
+                self.assertTrue(any("kf_show_prompt:" in cb for cb in callbacks))
+                # Full prompt must NOT be auto-sent as a separate message
+                bot.tg.send_message.assert_not_awaited()
+
+    def test_35_minimax_uses_6s_for_dialogue_over_5s_and_5s_otherwise(self):
+        """MiniMax must use 144 frames (6s) when beat dialogue > 5s and 124 frames (5.16s) when <= 5s."""
+        from shared.editorial_bot import video_pipeline as vp_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_projects = Path(tmp)
+            slug = "261215_test-dur"
+            pdir = tmp_projects / slug
+            (pdir / "keyframes").mkdir(parents=True)
+            (pdir / "clips").mkdir(parents=True)
+            (pdir / "keyframes" / "beat-01.png").write_bytes(b"png1")
+            (pdir / "keyframes" / "beat-02.png").write_bytes(b"png2")
+            (pdir / "beats.json").write_text(json.dumps({
+                "beats": [
+                    {"id": "beat-01", "duration_est_sec": 4.5, "scene_description": "A"},
+                    {"id": "beat-02", "duration_est_sec": 8.0, "scene_description": "B"},
+                ],
+            }), encoding="utf-8")
+
+            with patch.object(vp_mod, "PROJECTS_DIR", tmp_projects):
+                runner = vp_mod.VideoPipelineRunner(comfy_client=MagicMock())
+                runner.comfy_client.generate_minimax_clip = AsyncMock(return_value=True)
+
+                asyncio.run(runner.generate_minimax_clip(slug, "beat-01"))
+                self.assertEqual(runner.comfy_client.generate_minimax_clip.call_args.kwargs["length"], 124)
+
+                asyncio.run(runner.generate_minimax_clip(slug, "beat-02"))
+                self.assertEqual(runner.comfy_client.generate_minimax_clip.call_args.kwargs["length"], 144)
+
+    def test_36_prompt_didactic_reviewer_rewrites_metaphors_to_literal(self):
+        """PromptDidacticReviewer must review and update beat prompts/explanations before sending."""
+        from shared.editorial_bot.prompt_reviewer import PromptDidacticReviewer
+
+        fake_client = MagicMock()
+        fake_resp = MagicMock()
+        fake_resp.text = json.dumps([{
+            "id": "beat-01",
+            "visual_explanation_pt": "Um servidor desligado em um galpão enquanto um técnico desconecta o cabo.",
+            "animation_summary": "O técnico puxa o cabo de energia do servidor.",
+            "scene_description": "A technician unplugging a power cable from a dusty server rack in a dim room, 9:16",
+            "minimax_prompt": "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\n\nintegrated_multimodal_description: [Shot 1] The technician pulls the power cable out of the server rack.\noverall_soundscape: N/A\nnon_diegetic_music: N/A",
+        }])
+        fake_client.models.generate_content.return_value = fake_resp
+
+        reviewer = PromptDidacticReviewer(gemini_client=fake_client)
+        reviewed = asyncio.run(reviewer.review_beats_visuals(
+            "Startup falida",
+            {"title": "Distopia realista", "aesthetic": "Luz fria"},
+            [{"id": "beat-01", "narration": "A empresa fechou e vendeu os dados.", "scene_description": "Glowing brain melting into coins"}],
+        ))
+        self.assertIn("server", reviewed[0]["scene_description"])
+        self.assertIn("técnico", reviewed[0]["visual_explanation_pt"])
+
 
 if __name__ == "__main__":
     unittest.main()
