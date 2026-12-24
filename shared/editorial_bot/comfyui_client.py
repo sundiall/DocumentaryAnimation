@@ -87,14 +87,22 @@ class ComfyUIClient:
         logger.error("ComfyUI server failed to start within timeout.")
         return False
 
+    DEFAULT_SUNDIALL_CLIP_L = (
+        "Full-bleed edge-to-edge flat 2D Bauhaus constructivist paper-cut illustration, Precisionist geometry, "
+        "crisp scissor-cut matte paper layers, diagonal axes, solid background extending to all four edges, "
+        "clean graphic surfaces, warm cream, deep teal, charcoal black, vermilion red."
+    )
+
     def build_flux_schnell_workflow(
         self,
         prompt: str,
         width: int = 1024,
         height: int = 768,
-        steps: int = 4,
+        steps: int = 6,
         reference_image_name: Optional[str] = None,
-        denoise: float = 0.38
+        denoise: float = 0.38,
+        clip_l_prompt: Optional[str] = None,
+        guidance: float = 1.0,
     ) -> Dict[str, Any]:
         """
         FLUX.1 [schnell] GGUF Q4 Workflow (Apache 2.0 - Fully commercial/monetizable).
@@ -123,9 +131,14 @@ class ComfyUIClient:
                 "_meta": {"title": "VAE Loader (FLUX)"}
             },
             "4": {
-                "inputs": {"text": prompt, "clip": ["2", 0]},
-                "class_type": "CLIPTextEncode",
-                "_meta": {"title": "Prompt Positivo"}
+                "inputs": {
+                    "clip": ["2", 0],
+                    "clip_l": (clip_l_prompt or self.DEFAULT_SUNDIALL_CLIP_L).strip(),
+                    "t5xxl": prompt,
+                    "guidance": guidance,
+                },
+                "class_type": "CLIPTextEncodeFlux",
+                "_meta": {"title": "Dual Prompt FLUX (CLIP-L Style + T5 Scene)"}
             },
             "5": {
                 "inputs": {"model": ["1", 0], "conditioning": ["4", 0]},
@@ -273,7 +286,8 @@ class ComfyUIClient:
         height: int = 1024,
         timeout_sec: int = 600,
         reference_image: Optional[Path] = None,
-        denoise: float = 0.38
+        denoise: float = 0.38,
+        clip_l_prompt: Optional[str] = None,
     ) -> bool:
         if not await self.ensure_running():
             return False
@@ -296,6 +310,7 @@ class ComfyUIClient:
                 height=height,
                 reference_image_name=ref_name,
                 denoise=denoise,
+                clip_l_prompt=clip_l_prompt,
             )
         else:
             logger.info("FLUX.1 schnell not yet downloaded. Using Juggernaut XL fallback...")

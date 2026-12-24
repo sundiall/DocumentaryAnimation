@@ -198,7 +198,12 @@ def main():
         "--concurrency=4"
     ]
 
-    subprocess.run(cmd, cwd=str(remotion_dir), shell=True, check=True)
+    try:
+        subprocess.run(cmd, cwd=str(remotion_dir), shell=True, check=True)
+    except subprocess.CalledProcessError:
+        print("Warning: Remotion render failed with concurrency=4, retrying with concurrency=2...")
+        retry_cmd = cmd[:-1] + ["--concurrency=2"]
+        subprocess.run(retry_cmd, cwd=str(remotion_dir), shell=True, check=True)
     print(f"\nRender completed successfully!\nFile: {output_mp4}")
 
 if __name__ == "__main__":

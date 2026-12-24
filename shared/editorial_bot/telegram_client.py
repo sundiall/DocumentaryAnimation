@@ -371,3 +371,19 @@ class TelegramClient:
         except Exception as e:
             logger.error(f"Exception in send_audio: {e}")
         return None
+
+    async def download_file_bytes(self, file_id: str) -> Optional[bytes]:
+        """Downloads a Telegram file (e.g. user-sent photo) by file_id and returns raw bytes."""
+        try:
+            resp = await self.client.get(f"{self.base_url}/getFile", params={"file_id": file_id}, timeout=20.0)
+            resp.raise_for_status()
+            file_path = resp.json().get("result", {}).get("file_path")
+            if not file_path:
+                return None
+            file_url = f"https://api.telegram.org/file/bot{self.token}/{file_path}"
+            dl = await self.client.get(file_url, timeout=30.0)
+            dl.raise_for_status()
+            return dl.content
+        except Exception as e:
+            logger.error(f"Exception in download_file_bytes: {e}")
+            return None

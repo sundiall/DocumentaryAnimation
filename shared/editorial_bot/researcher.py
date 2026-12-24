@@ -235,7 +235,11 @@ Retorne ÚNICAMENTE o JSON."""
         )
         source_link = (topic.get("source_link") or topic.get("link") or "").strip()
         source_hint = f'\nLink original da notícia (INCLUA em "sources"): {source_link}' if source_link else ""
+        from .taste_engine import TasteEngine
+        memory_block = TasteEngine().get_prompt_memory_block(refresh=True)
         prompt = f"""Você é o Roteirista Chefe de um vídeo explicativo em formato vertical (9:16).
+{memory_block}
+
 Tema: "{topic['title']}"
 Enfoque Editorial: "{angle.get('title')}: {angle.get('focus')}"{source_hint}
 {visual_line}
@@ -264,6 +268,7 @@ Para cada beat, defina:
 - "minimax_prompt": Prompt de animação em inglês para o MiniMax-H3-Tiny (~5 segundos) que **anime de forma simples e didática apenas a ação mais importante deste beat** partindo de <Picture 1>, descrevendo **Quem, O quê, Como, Quando e Onde** com **linguagem específica e comum** (objetos e movimentos cotidianos e claros), mantendo a composição de <Picture 1> ancorada, SEM morphing caótico e SEM texto, números, jargão técnico ou gráficas. Formato obrigatório: "For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\\n\\nintegrated_multimodal_description: [Shot 1] <descrição simples, didática e em linguagem comum da ação principal em 9:16 partindo de <Picture 1>, respondendo quem/o quê/como/quando/onde, sem texto, números ou jargão>\\noverall_soundscape: N/A\\nnon_diegetic_music: N/A"
 - "camera_move": Movimento de câmera ("zoom_in_slow", "pan_right", "pan_up", "zoom_out_slow", "stationary_breathing")
 - "motion_type": Tipo de animação
+- "geo_context": null OU objeto {{"mode": "globe"|"map", "hub": "<lugar opcional>", "connections": ["<destino opcional>"], "tilt_deg": 0, "center_lon": -45, "center_lat": 15, "highlight_brazil_nordeste": false}} — OBRIGATÓRIO sempre que a cena mostrar o planeta Terra, hemisférios, continentes, mapas, países ou rotas geográficas (use `"mode": "globe"` para o planeta/hemisférios e `"mode": "map"` para mapas/rotas regionais).
 
 Também inclua na raiz do JSON:
 - "sources": array de 2 a 5 fontes reais com URLs ESPECÍFICAS completas de artigos, estudos ou comunicados (`https://...` com caminho completo do artigo, NUNCA homepages genéricas como `dominio.org` ou `https://www.site.com/`). Se houver link original da notícia acima, inclua-o obrigatoriamente (ex: ["📰 Fonte — https://exemplo.com/noticia-especifica"]).
@@ -337,10 +342,14 @@ Retorne ÚNICAMENTE um JSON:
             "beats": beats
         }
 
-        # Write beats.json
+        # Auto-assign next available Mon-Fri 12:00 BRT release slot to avoid rerenders
+        from .release_scheduler import assign_release_slot
         beats_path = project_dir / "beats.json"
         with open(beats_path, "w", encoding="utf-8") as f:
             json.dump(beat_data, f, indent=2, ensure_ascii=False)
+        slot_date, _ = assign_release_slot(project_dir, projects_dir=PROJECTS_DIR)
+        beat_data["creation_date"] = slot_date
+        beat_data["scheduled_release_date"] = slot_date
 
         visual_md_label = f"{visual.get('title')} ({visual.get('description')})" if visual else "A definir (3 propostas a seguir)"
         visual_tg_line = f"🎨 <b>Visual:</b> {visual.get('title')}\n" if visual else ""
@@ -501,6 +510,9 @@ Retorne ÚNICAMENTE um JSON array com os {len(beats)} objetos."""
 
         with open(beats_path, "w", encoding="utf-8") as f:
             json.dump(beat_data, f, indent=2, ensure_ascii=False)
+        if not beat_data.get("scheduled_release_date"):
+            from .release_scheduler import assign_release_slot
+            assign_release_slot(project_dir, projects_dir=PROJECTS_DIR)
 
         header_text = (
             f"🎨 <b>Visuais Atualizados (Roteiro Mantido)</b>\n\n"

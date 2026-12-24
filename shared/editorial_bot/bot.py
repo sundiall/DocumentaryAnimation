@@ -20,8 +20,24 @@ from logging.handlers import RotatingFileHandler
 from .credit_guard import CreditGuard
 from .news_curator import NewsCurator
 from .researcher import EditorialResearcher, ensure_dated_slug
+from .release_scheduler import (
+    assign_release_slot,
+    get_due_releases,
+    get_next_available_slot,
+    get_schedule_overview,
+    mark_cloud_scheduled,
+    now_brazil,
+)
+from .cloud_queue import (
+    _brt_noon_to_utc_iso,
+    enqueue_ig_release,
+    enqueue_yt_release,
+    list_cloud_queue,
+    sync_cloud_ig_receipt,
+)
 from .telegram_client import TelegramClient, make_callback_data, resolve_callback_slug, split_text_chunks
 from .video_pipeline import VideoPipelineRunner
+from .visual_qa_agent import run_agentic_project_qa
 from .taste_engine import TasteEngine
 from .youtube_publisher import (
     YOUTUBE_CHANNELS,
@@ -77,8 +93,10 @@ class EditorialBotDaemon:
         self.editing_visual_beat_id: Optional[str] = None
         self.keep_script_on_visual_change: bool = False
         self.seen_topic_titles: List[str] = []
+        self.seen_topic_links: List[str] = []
         self.approved_beats: Dict[str, Set[str]] = {}
         self.approved_beat_visuals: Dict[str, Set[str]] = {}
+        self.approved_clips: Dict[str, Set[str]] = {}
         self.active_clip_tasks: Dict[tuple, asyncio.Task] = {}
         self.clip_task_status: Dict[tuple, Dict[str, Any]] = {}
         self.active_publish_tasks: Dict[str, asyncio.Task] = {}
@@ -104,6 +122,10 @@ class EditorialBotDaemon:
         """Register Telegram slash commands menu so options appear when user types '/'."""
         commands = [
             {"command": "pautas", "description": "Investigar notícias e ver opções em alta"},
+            {"command": "proyectos", "description": "Reactivar o retomar un proyecto anterior"},
+            {"command": "agenda", "description": "Ver agenda de releases (Seg-Sex 12:00 BRT)"},
+            {"command": "cola", "description": "Consultar fila agendada na nuvem (GCS + YT)"},
+            {"command": "qa_auto", "description": "Executar QA agéntico de fotogramas e vídeos"},
             {"command": "restart", "description": "Reiniciar bot e limpar fila/histórico do agente"},
             {"command": "status", "description": "Verificar se o bot está online e seu estado atual"},
             {"command": "comfyui", "description": "Verificar status do gerador de imagens"},
@@ -117,26 +139,108 @@ class EditorialBotDaemon:
         text = (
             "🔬 <b>Estúdio Editorial de Vídeos Explicativos</b>\n\n"
             "Bem-vindo ao fluxo de produção de vídeos curtos (ciência, tecnologia e saúde no Brasil e no mundo).\n\n"
-            "<b>Fluxo em 4 Etapas:</b>\n"
+            "<b>Fluxo Automatizado (4 Etapas):</b>\n"
             "1. 📰 <b>Pautas em Alta:</b> Notícias com métricas reais de viralidade.\n"
             "2. 🎯 <b>Enfoque Editorial:</b> 3 opções de abordagem e por que viralizam.\n"
-            "3. 🎨 <b>Direção Visual:</b> 3 opções de estilo visual e diagramas.\n"
-            "4. 🎬 <b>Roteiro & Fotogramas:</b> 61s exatos e revisão de imagem por imagem antes do vídeo.\n\n"
-            "<i>Toque abaixo para ver as pautas de hoje:</i>"
+            "3. 🎨 <b>Direção Visual:</b> 3 opções de estilo visual (ao escolher, dispara o pipeline automático).\n"
+            "4. 🤖 <b>Produção & QA Agéntico:</b> Geração + revisão automática de fotogramas e clipes, renderização das 3 versões (PT-BR, EN-US, ES-MX) e publicação manual (YT + IG).\n\n"
+            "<i>Toque abaixo para começar ou retomar um projeto:</i>"
         )
         markup = {
             "inline_keyboard": [
                 [{"text": "📰 Ver Pautas em Alta", "callback_data": "cmd:fetch_news"}],
+                [{"text": "📂 Retomar Projeto Anterior", "callback_data": "cmd:list_projects"}],
                 [{"text": "⚙️ Status do ComfyUI", "callback_data": "cmd:comfy_status"}]
             ]
         }
         await self.tg.send_message(chat_id, text, reply_markup=markup)
 
+    async def handle_list_projects(self, chat_id: int):
+        """Lists recent projects in PROJECTS_DIR so the user can reactivate/resume any of them."""
+        if not PROJECTS_DIR.exists():
+            await self.tg.send_message(chat_id, "⚠️ Nenhum diretório de projetos encontrado.")
+            return
+
+        project_dirs = sorted(
+            [p for p in PROJECTS_DIR.iterdir() if p.is_dir() and (p / "beats.json").exists()],
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )[:8]
+
+        if not project_dirs:
+            await self.tg.send_message(chat_id, "📭 Nenhum projeto anterior com <code>beats.json</code> encontrado.")
+            return
+
+        rows = []
+        lines = ["📂 <b>Projetos Anteriores Disponíveis:</b>\n"]
+        for p in project_dirs:
+            slug = p.name
+            kf_count = len(list((p / "keyframes").glob("beat-*.png"))) if (p / "keyframes").exists() else 0
+            clip_count = len([c for c in (p / "clips").glob("beat-*.mp4") if "_ramped" not in c.name]) if (p / "clips").exists() else 0
+            render_ok = (p / "renders").exists() and any((p / "renders").glob("*.mp4"))
+            badge = "🎬" if render_ok else ("🎞️" if clip_count > 0 else "🖼️")
+            lines.append(f"{badge} <code>{html.escape(slug)}</code> — KF:{kf_count} | Clips:{clip_count}")
+            rows.append([{"text": f"{badge} {slug[:34]}", "callback_data": self._cb("resume_proj", slug)}])
+
+        await self.tg.send_message(chat_id, "\n".join(lines), reply_markup={"inline_keyboard": rows})
+
+    async def handle_resume_project(self, chat_id: int, slug: str):
+        """Reactivates a previous project in the bot session and shows its action menu."""
+        project_dir = PROJECTS_DIR / slug
+        beats_file = project_dir / "beats.json"
+        if not beats_file.exists():
+            await self.tg.send_message(chat_id, f"⚠️ Projeto <code>{html.escape(slug)}</code> não encontrado.")
+            return
+
+        try:
+            data = json.loads(beats_file.read_text(encoding="utf-8"))
+        except Exception as e:
+            await self.tg.send_message(chat_id, f"❌ Erro ao ler <code>beats.json</code>: {html.escape(str(e))}")
+            return
+
+        beats = data.get("beats", [])
+        total_beats = len(beats)
+        title = data.get("title", slug)
+
+        self.active_project_slug = slug
+        self.active_topic = {"slug": slug, "title": title}
+        self.current_state = "STAGE_5_KEYFRAMES"
+        if slug not in self.approved_beats:
+            self.approved_beats[slug] = set()
+        for b in beats:
+            bid = b.get("id")
+            if bid and (project_dir / "clips" / f"{bid}.mp4").exists():
+                self.approved_beats[slug].add(bid)
+        self.agent.save_session(self)
+
+        kf_count = sum(1 for b in beats if (project_dir / "keyframes" / f"{b.get('id')}.png").exists())
+        clip_count = sum(1 for b in beats if (project_dir / "clips" / f"{b.get('id')}.mp4").exists())
+        audio_ok = (project_dir / "audio" / "full_narration.mp3").exists()
+
+        rows = [
+            [{"text": "🤖 Auto-QA Agéntico (Imagem + Vídeo)", "callback_data": self._cb("qa_auto", slug)}],
+            [{"text": "📩 Ver / Reenviar Fotogramas", "callback_data": self._cb("kf_resend_pending", slug)}],
+        ]
+        if clip_count >= total_beats and total_beats > 0:
+            rows.insert(0, [{"text": "🎬 Renderizar Vídeo MP4 Final (Remotion)", "callback_data": self._cb("start_video_render", slug)}])
+
+        await self.tg.send_message(
+            chat_id,
+            f"✅ <b>Projeto reativado:</b> <code>{html.escape(slug)}</code>\n"
+            f"📌 <b>Título:</b> {html.escape(title)}\n"
+            f"• <b>Fotogramas:</b> {kf_count}/{total_beats}\n"
+            f"• <b>Clipes MiniMax:</b> {clip_count}/{total_beats}\n"
+            f"• <b>Narração MP3:</b> {'✅ Pronta' if audio_ok else '⏳ Pendente'}\n\n"
+            f"<i>Escolha o próximo passo abaixo:</i>",
+            reply_markup={"inline_keyboard": rows},
+        )
+
     # --- ETAPA 1: Pautas com Título, Resumo e Viralidade (Botões: 1, 2, 3) ---
-    async def handle_fetch_news(self, chat_id: int):
+    async def handle_fetch_news(self, chat_id: int, topic_query: Optional[str] = None):
+        header_label = f'Pautas sobre "{html.escape(topic_query)}"' if topic_query else "Pautas em Alta"
         status_msg = await self.tg.send_message(
             chat_id,
-            "🔍 <b>[Status: Buscando Pautas em Alta]</b>\n"
+            f"🔍 <b>[Status: Buscando {header_label}]</b>\n"
             "• Iniciando conexão com feeds RSS...\n"
             "<i>Aguarde alguns segundos...</i>"
         )
@@ -152,13 +256,22 @@ class EditorialBotDaemon:
             proposals = await self.curator.get_yesterday_news_proposals(
                 on_progress=report_progress,
                 excluded_titles=self.seen_topic_titles,
+                excluded_links=getattr(self, "seen_topic_links", []),
+                topic_query=topic_query,
             )
             self.current_proposals = {p["id"]: p for p in proposals}
+            if not hasattr(self, "seen_topic_links"):
+                self.seen_topic_links = []
             for p in proposals:
                 t = (p.get("title") or "").strip()
                 if t and t not in self.seen_topic_titles:
                     self.seen_topic_titles.append(t)
+                for key in ("source_link", "raw_source_link"):
+                    lnk = (p.get(key) or "").strip()
+                    if lnk and lnk not in self.seen_topic_links:
+                        self.seen_topic_links.append(lnk)
             self.seen_topic_titles = self.seen_topic_titles[-60:]
+            self.seen_topic_links = self.seen_topic_links[-60:]
             self.current_state = "STAGE_1_TOPICS"
             self.agent.save_session(self)
 
@@ -383,6 +496,12 @@ class EditorialBotDaemon:
 
             beats = result.get("beats", [])
             await self.send_beat_explanations_for_approval(chat_id, slug, beats)
+            await self.tg.send_message(
+                chat_id,
+                f"🚀 <b>Fluxo automático ativado para <code>{slug}</code>!</b>\n"
+                f"Disparando geração de fotogramas, QA agéntico (imagem + vídeo) e renderização das 3 versões..."
+            )
+            asyncio.create_task(self.handle_agentic_qa(chat_id, slug, auto_render_3_locales=True))
         except Exception as e:
             logger.error(f"Error generating beat explanations: {e}", exc_info=True)
             await self.tg.send_message(chat_id, f"❌ Erro ao detalhar visuais por beat: {e}")
@@ -407,13 +526,12 @@ class EditorialBotDaemon:
             text = (
                 f"🎬 <b>Beat {idx}/{total}: {title}</b> ({dur_sec:.1f}s)\n\n"
                 f"🗣️ <b>Narração:</b>\n<i>\"{narration}\"</i>\n\n"
-                f"🎨 <b>Cena visual proposta:</b>\n{vis_exp}\n\n"
-                f"🎞️ <b>Animação proposta (~{anim_sec}s):</b>\n{anim_sum}"
+                f"🎨 <b>Cena visual:</b>\n{vis_exp}\n\n"
+                f"🎞️ <b>Animação (~{anim_sec}s):</b>\n{anim_sum}"
             )
             markup = {
                 "inline_keyboard": [
                     [
-                        {"text": f"✅ Aprovar Beat {idx} (Gerar Fotograma)", "callback_data": self._cb("approve_beat_vis", slug, bid)},
                         {"text": f"✏️ Ajustar Beat {idx}", "callback_data": self._cb("edit_beat_vis", slug, bid)},
                     ]
                 ]
@@ -616,20 +734,106 @@ class EditorialBotDaemon:
         clips_ready = sum(1 for bid in beat_ids if (clips_dir / f"{bid}.mp4").exists())
 
         text = (
-            f"📊 <b>Fotogramas de <code>{slug}</code></b>\n"
+            f"📊 <b>Status de Produção: <code>{slug}</code></b>\n"
             f"• <b>Fotogramas aprovados:</b> {len(approved)}/{total_beats}\n"
             f"• <b>Clipes MiniMax (~5s) gerados:</b> {clips_ready}/{total_beats}\n\n"
-            f"👉 Toque em <b>✅ Aprovar</b> em cada fotograma acima para disparar a animação MiniMax-H3-Tiny (~5s). "
-            f"Quando todos os clipes estiverem prontos, liberaremos o render final no Remotion."
+            f"🤖 Toque em <b>Auto-QA Agéntico</b> abaixo para revisar/regenerar os pendentes (pulando os já aprovados) e renderizar as 3 versões finais."
         )
         rows = []
         if clips_ready >= total_beats:
             rows.append([{"text": "🎬 Renderizar Vídeo MP4 Final (Remotion)", "callback_data": self._cb("start_video_render", slug)}])
         if len(approved) < total_beats:
             rows.append([{"text": "📩 Reenviar Fotogramas Pendentes", "callback_data": self._cb("kf_resend_pending", slug)}])
+        rows.append([{"text": "🤖 Auto-QA Agéntico (Imagem + Vídeo)", "callback_data": self._cb("qa_auto", slug)}])
         rows.append([{"text": "🔄 Reroll de Todos os Fotogramas", "callback_data": self._cb("kf_reroll_all", slug)}])
 
         await self.tg.send_message(chat_id, text, reply_markup={"inline_keyboard": rows})
+
+    async def handle_agentic_qa(
+        self,
+        chat_id: int,
+        slug: str,
+        beat_id: Optional[str] = None,
+        auto_render_3_locales: bool = True,
+    ):
+        await self.tg.send_message(
+            chat_id,
+            f"🤖 <b>Iniciando QA Agéntico (Imagem + Vídeo Diferencial)</b> para <code>{slug}</code>...\n"
+            f"<i>(Fotogramas e vídeos já aprovados serão pulados automaticamente)</i>"
+        )
+        async def _notify(msg: str):
+            await self.tg.send_message(chat_id, msg)
+
+        async def _on_image_reviewed(img_path: Path, beat: Dict[str, Any], attempt: int, img_res: Dict[str, Any]):
+            bid = beat.get("id", "beat")
+            verdict = img_res.get("verdict", "REJECT")
+            icon = "✅" if verdict == "APPROVE" else "🖼️"
+            vis_desc = (beat.get("visual_explanation_pt") or beat.get("narration") or "").strip()[:260]
+            caption = (
+                f"{icon} <b>[{bid}] Fotograma (tentativa {attempt}) — {verdict}</b>\n"
+                f"📝 <b>Beat:</b> {html.escape(vis_desc)}"
+            )
+            await self.tg.send_photo(chat_id, img_path, caption=caption)
+
+        async def _on_video_approved(clip_path: Path, beat: Dict[str, Any], vid_res: Dict[str, Any]):
+            bid = beat.get("id", "beat")
+            action_txt = (vid_res.get("interpreted_action") or "").strip()[:280]
+            await self.tg.send_video(
+                chat_id,
+                clip_path,
+                caption=f"🎞️ <b>[{bid}] Vídeo Aprovado pelo QA</b>\n<i>{html.escape(action_txt)}</i>",
+            )
+
+        try:
+            # Ensure audio is generated before final rendering
+            audio_dir = PROJECTS_DIR / slug / "audio"
+            if not audio_dir.exists() or not any(audio_dir.glob("beat-*.mp3")):
+                await self.video_pipeline.generate_voiceover(slug)
+
+            results = await run_agentic_project_qa(
+                slug=slug,
+                projects_dir=PROJECTS_DIR,
+                video_pipeline=self.video_pipeline,
+                notify=_notify,
+                on_image_reviewed=_on_image_reviewed,
+                on_video_approved=_on_video_approved,
+                beat_id=beat_id,
+                auto_regenerate=True,
+                skip_approved=True,
+            )
+            approved = sum(1 for r in results if r.get("status") == "APPROVED")
+            await self.tg.send_message(
+                chat_id,
+                f"🏁 <b>QA Agéntico concluído para <code>{slug}</code>:</b> {approved}/{len(results)} beats aprovados."
+            )
+            if auto_render_3_locales and len(results) > 0 and approved == len(results):
+                # Trigger agent learning cycle as soon as all beats pass QA and go to render
+                try:
+                    base_slug = slug.split("/locales/")[0]
+                    bpath = PROJECTS_DIR / base_slug / "beats.json"
+                    bdata = json.loads(bpath.read_text(encoding="utf-8")) if bpath.exists() else {}
+                    learn = self.taste_engine.record_published_video_learning(slug, bdata, platform="qa_approved")
+                    await self.tg.send_message(
+                        chat_id,
+                        f"🧠 <b>Ciclo de aprendizado concluído (QA 100% aprovado):</b>\n"
+                        f"• <b>Tema registrado:</b> {html.escape(learn['title'][:80])}\n"
+                        f"• <b>Estilo validado:</b> {html.escape(learn['visual_direction'][:80])}\n"
+                        f"• <b>Sinais deste projeto:</b> {learn['positive_signals']} ✅ | {learn['negative_lessons']} lições ❌\n"
+                        f"• <b>Regras consolidadas no TasteEngine:</b> {learn['total_constraints']}"
+                    )
+                except Exception as le:
+                    logger.warning(f"Post-QA learning warning for {slug}: {le}")
+
+                await self.tg.send_message(
+                    chat_id,
+                    f"🎬 <b>Todos os {len(results)} vídeos aprovados!</b> Renderizando as 3 versões finais (PT-BR, EN-US, ES-MX)...\n"
+                    f"<i>(Publicação no YouTube e Instagram permanece manual nos botões abaixo de cada vídeo)</i>"
+                )
+                await self.handle_render_video(chat_id, slug)
+                await self.handle_localize_and_render(chat_id, slug, "both")
+        except Exception as e:
+            logger.error(f"Agentic QA error for {slug}: {e}", exc_info=True)
+            await self.tg.send_message(chat_id, f"❌ <b>Erro no QA Agéntico:</b> <pre>{html.escape(str(e))}</pre>")
 
     async def handle_resend_pending_keyframes(self, chat_id: int, slug: str):
         project_dir = PROJECTS_DIR / slug
@@ -664,30 +868,18 @@ class EditorialBotDaemon:
             prompt_override=prompt_override
         )
         if out_img and out_img.exists():
-            v_data = self.video_pipeline.get_keyframe_versions(slug, bid)
-            v_count = len(v_data.get("versions", []))
-            active_v = v_data.get("active_version", 1)
-
-            caption = (
-                f"✨ <b>Novo Fotograma para {bid} (v{active_v})</b>\n"
-                f"Aprova o resultado?"
-            )
-            buttons = [
-                {"text": "✅ Aprovar", "callback_data": self._cb("kf_approve", slug, bid)},
-                {"text": "🔄 Outro Reroll", "callback_data": self._cb("kf_reroll", slug, bid)},
-                {"text": "✏️ Ajustar Prompt", "callback_data": self._cb("kf_edit", slug, bid)}
-            ]
-            rows = [buttons]
-            if v_count > 1:
-                rows.append([{"text": f"⏮️ Ver / Restaurar Versão ({active_v}/{v_count})", "callback_data": self._cb("kf_versions", slug, bid)}])
-
-            await self.tg.send_photo(chat_id, out_img, caption=caption, reply_markup={"inline_keyboard": rows})
-            full_prompt = self.video_pipeline.get_active_keyframe_prompt(slug, bid)
-            if full_prompt:
-                await self.tg.send_message(
-                    chat_id,
-                    f"📝 <b>Prompt FLUX completo ({bid} · v{active_v}):</b>\n<pre>{html.escape(full_prompt)}</pre>"
-                )
+            beats_list = []
+            beats_file = PROJECTS_DIR / slug / "beats.json"
+            if beats_file.exists():
+                try:
+                    with open(beats_file, "r", encoding="utf-8") as _f:
+                        beats_list = json.load(_f).get("beats", [])
+                except Exception:
+                    beats_list = []
+            idx = next((i for i, b in enumerate(beats_list, 1) if b.get("id") == bid), 1)
+            total = len(beats_list) or 5
+            beat_data = next((b for b in beats_list if b.get("id") == bid), {"id": bid, "title": bid})
+            await self.send_keyframe_to_chat(chat_id, slug, bid, idx, total, out_img, beat_data)
         else:
             await self.tg.send_message(chat_id, f"⚠️ Falha ao regenerar fotograma para {bid}.")
 
@@ -782,7 +974,8 @@ class EditorialBotDaemon:
             is_base = "/locales/" not in slug
             kb_rows = [
                 [
-                    {"text": "🚀 Publicar YT + IG", "callback_data": self._cb("approve_video", slug)},
+                    {"text": "🚀 Publicar Agora (YT + IG)", "callback_data": self._cb("approve_video", slug)},
+                    {"text": "☁️ Agendar na Nuvem (12:00 BRT)", "callback_data": self._cb("cloud_sched", slug)},
                 ],
             ]
             if is_base:
@@ -1109,10 +1302,23 @@ class EditorialBotDaemon:
 
                 if clip_path and clip_path.exists():
                     self.clip_task_status[task_key] = {"status": "done", "detail": "Clipe pronto"}
+                    if not hasattr(self, "approved_clips"):
+                        self.approved_clips = {}
+                    if slug in self.approved_clips:
+                        self.approved_clips[slug].discard(bid)
+                    clip_markup = {
+                        "inline_keyboard": [
+                            [
+                                {"text": "✅ Aceitar Clipe", "callback_data": self._cb("clip_approve", slug, bid)},
+                                {"text": "🔄 Reroll Clipe", "callback_data": self._cb("clip_reroll", slug, bid)},
+                            ]
+                        ]
+                    }
                     await self.tg.send_video(
                         chat_id,
                         clip_path,
-                        caption=f"🎞️ <b>Clipe MiniMax-H3-Tiny pronto:</b> <code>{slug}/{bid}</code> (~5s)"
+                        caption=f"🎞️ <b>Clipe MiniMax-H3-Tiny pronto:</b> <code>{slug}/{bid}</code> (~5s)\n<i>Aceita este clipe ou deseja fazer reroll?</i>",
+                        reply_markup=clip_markup,
                     )
                     clips_dir = PROJECTS_DIR / slug / "clips"
                     ready_count = len([p for p in clips_dir.glob("beat-*.mp4") if "_ramped" not in p.name])
@@ -1251,6 +1457,20 @@ class EditorialBotDaemon:
         if data in ("cmd:fetch_news", "cmd:more_news"):
             await self.tg.answer_callback_query(cq_id, "🔍 Buscando pautas inéditas...")
             await self.handle_fetch_news(chat_id)
+        elif data == "cmd:list_projects":
+            await self.tg.answer_callback_query(cq_id, "📂 Carregando projetos anteriores...")
+            await self.handle_list_projects(chat_id)
+        elif data == "cmd:agenda":
+            await self.tg.answer_callback_query(cq_id, "📅 Carregando agenda de releases...")
+            await self.handle_release_agenda(chat_id)
+        elif data.startswith("cloud_sched:"):
+            slug = self._resolve_slug(data.split(":", 1)[1])
+            await self.tg.answer_callback_query(cq_id, "☁️ Agendando na nuvem...")
+            asyncio.create_task(self.handle_schedule_to_cloud(chat_id, slug))
+        elif data.startswith("resume_proj:"):
+            slug = self._resolve_slug(data.split(":", 1)[1])
+            await self.tg.answer_callback_query(cq_id, f"✅ Reativando {slug}...")
+            await self.handle_resume_project(chat_id, slug)
         elif data in ["cmd:comfy_status", "cmd:status_comfy"]:
             await self.tg.answer_callback_query(cq_id, "⚙️ Verificando status...")
             running = await self.comfy.is_running()
@@ -1267,6 +1487,10 @@ class EditorialBotDaemon:
                 await self.tg.send_message(chat_id, "✅ ComfyUI online em http://127.0.0.1:8188")
             else:
                 await self.tg.send_message(chat_id, "❌ Falha ao iniciar o ComfyUI.")
+        elif data.startswith("qa_auto:"):
+            slug = self._resolve_slug(data.split(":", 1)[1])
+            await self.tg.answer_callback_query(cq_id, "🤖 Iniciando QA Agéntico...")
+            asyncio.create_task(self.handle_agentic_qa(chat_id, slug))
         elif data.startswith("sel_topic:"):
             await self.tg.answer_callback_query(cq_id, "🎯 Tema selecionado! Carregando enfoques...")
             topic_id = data.split(":", 1)[1]
@@ -1333,6 +1557,41 @@ class EditorialBotDaemon:
             parts = data.split(":")
             slug, bid = self._resolve_slug(parts[1]), parts[2]
             await self.tg.answer_callback_query(cq_id, f"✅ {bid} aprovado! Gerando clipe MiniMax...")
+            await self.trigger_approve_and_animate(chat_id, slug, bid)
+        elif data.startswith("clip_approve:"):
+            parts = data.split(":")
+            slug, bid = self._resolve_slug(parts[1]), parts[2]
+            await self.tg.answer_callback_query(cq_id, f"✅ Clipe {bid} aceito!")
+            if not hasattr(self, "approved_clips"):
+                self.approved_clips = {}
+            self.approved_clips.setdefault(slug, set()).add(bid)
+            self.taste_engine.record_feedback(slug, "motion", "positive", f"Clipe {bid} aceito", f"Clipe {bid} aprovado")
+            self.agent.save_session(self)
+            total_beats = 5
+            beats_path = PROJECTS_DIR / slug / "beats.json"
+            if beats_path.exists():
+                try:
+                    with open(beats_path, "r", encoding="utf-8") as _f:
+                        total_beats = len(json.load(_f).get("beats", [])) or total_beats
+                except Exception:
+                    pass
+            accepted_count = len(self.approved_clips[slug])
+            await self.tg.send_message(
+                chat_id,
+                f"✅ <b>Clipe {html.escape(bid)} aceito ({accepted_count}/{total_beats}).</b>",
+                reply_markup=(
+                    {"inline_keyboard": [[{"text": "🎬 Renderizar Vídeo MP4 Final", "callback_data": self._cb("start_video_render", slug)}]]}
+                    if accepted_count >= total_beats else None
+                ),
+            )
+        elif data.startswith("clip_reroll:"):
+            parts = data.split(":")
+            slug, bid = self._resolve_slug(parts[1]), parts[2]
+            await self.tg.answer_callback_query(cq_id, f"🔄 Regerando clipe {bid}...")
+            if hasattr(self, "approved_clips") and slug in self.approved_clips:
+                self.approved_clips[slug].discard(bid)
+                self.agent.save_session(self)
+            self.taste_engine.record_feedback(slug, "motion", "negative", f"Reroll de clipe solicitado para {bid}", f"Reroll clipe {bid}")
             await self.trigger_approve_and_animate(chat_id, slug, bid)
         elif data.startswith("kf_reroll:"):
             await self.tg.answer_callback_query(cq_id, "🎲 Regenerando fotograma...")
@@ -1449,6 +1708,92 @@ class EditorialBotDaemon:
         rows = [buttons_row[i:i+3] for i in range(0, len(buttons_row), 3)]
         await self.tg.send_message(chat_id, text, reply_markup={"inline_keyboard": rows})
 
+    async def handle_agentic_qa(
+        self,
+        chat_id: int,
+        slug: str,
+        beat_id: Optional[str] = None,
+        auto_render_3_locales: bool = True,
+    ):
+        await self.tg.send_message(
+            chat_id,
+            f"🤖 <b>Iniciando QA Agéntico (Imagem + Vídeo Diferencial)</b> para <code>{slug}</code>...\n"
+            f"<i>(Fotogramas e vídeos já aprovados serão pulados automaticamente)</i>"
+        )
+        async def _notify(msg: str):
+            await self.tg.send_message(chat_id, msg)
+
+        async def _on_image_reviewed(img_path: Path, beat: Dict[str, Any], attempt: int, img_res: Dict[str, Any]):
+            bid = beat.get("id", "beat")
+            verdict = img_res.get("verdict", "REJECT")
+            icon = "✅" if verdict == "APPROVE" else "🖼️"
+            vis_desc = (beat.get("visual_explanation_pt") or beat.get("narration") or "").strip()[:260]
+            caption = (
+                f"{icon} <b>[{bid}] Fotograma (tentativa {attempt}) — {verdict}</b>\n"
+                f"📝 <b>Beat:</b> {html.escape(vis_desc)}"
+            )
+            await self.tg.send_photo(chat_id, img_path, caption=caption)
+
+        async def _on_video_approved(clip_path: Path, beat: Dict[str, Any], vid_res: Dict[str, Any]):
+            bid = beat.get("id", "beat")
+            action_txt = (vid_res.get("interpreted_action") or "").strip()[:280]
+            await self.tg.send_video(
+                chat_id,
+                clip_path,
+                caption=f"🎞️ <b>[{bid}] Vídeo Aprovado pelo QA</b>\n<i>{html.escape(action_txt)}</i>",
+            )
+
+        try:
+            # Ensure audio is generated before final rendering
+            audio_dir = PROJECTS_DIR / slug / "audio"
+            if not audio_dir.exists() or not any(audio_dir.glob("beat-*.mp3")):
+                await self.video_pipeline.generate_voiceover(slug)
+
+            results = await run_agentic_project_qa(
+                slug=slug,
+                projects_dir=PROJECTS_DIR,
+                video_pipeline=self.video_pipeline,
+                notify=_notify,
+                on_image_reviewed=_on_image_reviewed,
+                on_video_approved=_on_video_approved,
+                beat_id=beat_id,
+                auto_regenerate=True,
+                skip_approved=True,
+            )
+            approved = sum(1 for r in results if r.get("status") == "APPROVED")
+            await self.tg.send_message(
+                chat_id,
+                f"🏁 <b>QA Agéntico concluído para <code>{slug}</code>:</b> {approved}/{len(results)} beats aprovados."
+            )
+            if auto_render_3_locales and len(results) > 0 and approved == len(results):
+                # Trigger agent learning cycle as soon as all beats pass QA and go to render
+                try:
+                    base_slug = slug.split("/locales/")[0]
+                    bpath = PROJECTS_DIR / base_slug / "beats.json"
+                    bdata = json.loads(bpath.read_text(encoding="utf-8")) if bpath.exists() else {}
+                    learn = self.taste_engine.record_published_video_learning(slug, bdata, platform="qa_approved")
+                    await self.tg.send_message(
+                        chat_id,
+                        f"🧠 <b>Ciclo de aprendizado concluído (QA 100% aprovado):</b>\n"
+                        f"• <b>Tema registrado:</b> {html.escape(learn['title'][:80])}\n"
+                        f"• <b>Estilo validado:</b> {html.escape(learn['visual_direction'][:80])}\n"
+                        f"• <b>Sinais deste projeto:</b> {learn['positive_signals']} ✅ | {learn['negative_lessons']} lições ❌\n"
+                        f"• <b>Regras consolidadas no TasteEngine:</b> {learn['total_constraints']}"
+                    )
+                except Exception as le:
+                    logger.warning(f"Post-QA learning warning for {slug}: {le}")
+
+                await self.tg.send_message(
+                    chat_id,
+                    f"🎬 <b>Todos os {len(results)} vídeos aprovados!</b> Renderizando as 3 versões finais (PT-BR, EN-US, ES-MX)...\n"
+                    f"<i>(Publicação no YouTube e Instagram permanece manual nos botões abaixo de cada vídeo)</i>"
+                )
+                await self.handle_render_video(chat_id, slug)
+                await self.handle_localize_and_render(chat_id, slug, "both")
+        except Exception as e:
+            logger.error(f"Agentic QA error for {slug}: {e}", exc_info=True)
+            await self.tg.send_message(chat_id, f"❌ <b>Erro no QA Agéntico:</b> <pre>{html.escape(str(e))}</pre>")
+
     async def handle_rollback_keyframe(self, chat_id: int, slug: str, bid: str, version: int):
         restored_path = self.video_pipeline.rollback_keyframe(slug, bid, version)
         if restored_path and restored_path.exists():
@@ -1501,7 +1846,8 @@ class EditorialBotDaemon:
             is_base = "/locales/" not in slug
             kb_rows = [
                 [
-                    {"text": "🚀 Publicar YT + IG", "callback_data": self._cb("approve_video", slug)},
+                    {"text": "🚀 Publicar Agora (YT + IG)", "callback_data": self._cb("approve_video", slug)},
+                    {"text": "☁️ Agendar na Nuvem (12:00 BRT)", "callback_data": self._cb("cloud_sched", slug)},
                 ],
             ]
             if is_base:
@@ -1572,17 +1918,38 @@ class EditorialBotDaemon:
     async def handle_text_message(self, message: Dict[str, Any]):
         chat_id = message["chat"]["id"]
         from_user = message["from"]["id"]
-        text = message.get("text", "").strip()
+        text = (message.get("text") or message.get("caption") or "").strip()
 
         if not self.is_authorized(from_user):
             logger.warning(f"Unauthorized message from user {from_user}")
             return
+
+        image_bytes: Optional[bytes] = None
+        if message.get("photo"):
+            try:
+                file_id = message["photo"][-1]["file_id"]
+                image_bytes = await self.tg.download_file_bytes(file_id)
+            except Exception as e:
+                logger.warning(f"Failed to download user photo: {e}")
+
+        if not text and not image_bytes:
+            return
+        if image_bytes and not text:
+            text = "Analiza esta imagen que te envié."
 
         clean_text = text.lower()
         clean_text = re.sub(r"@\w+", "", clean_text).strip()
 
         if clean_text in ["/start", "start", "/menu", "menu", "/ajuda", "ajuda", "/help", "help"]:
             await self.handle_start(chat_id)
+            return
+
+        if clean_text in ["/agenda", "agenda", "/programar", "programar", "/schedule", "schedule"]:
+            await self.handle_release_agenda(chat_id)
+            return
+
+        if clean_text in ["/cola", "cola", "/fila", "fila", "/queue", "queue"]:
+            await self.handle_cloud_queue(chat_id)
             return
 
         if clean_text in ["/restart", "restart", "/reset", "reset"]:
@@ -1600,9 +1967,40 @@ class EditorialBotDaemon:
             await self.handle_fetch_news(chat_id)
             return
 
+        if clean_text.startswith("/pautas "):
+            q_arg = text.strip().split(None, 1)[1].strip()
+            await self.handle_fetch_news(chat_id, topic_query=q_arg or None)
+            return
+
+        # Deterministic fast-path ONLY for pure generic "more pautas / other news" phrases (no topic modifiers)
+        if re.fullmatch(
+            r"(?:dame|hazme|busca|procura|genera|quiero|ver|mostrar)?\s*(?:m[aá]s|mais|otras?|outras?|novas?|nuevas?)\s+(?:pautas?|not[ií]cias?|temas?)\s*[.!?]*",
+            clean_text,
+        ):
+            await self.handle_fetch_news(chat_id)
+            return
+        if self.current_state == "STAGE_1_TOPICS" and re.search(
+            r"\b(m[aá]s|mais|otras?|outras?|ninguna|nenhuma)\b", clean_text
+        ) and not re.search(r"\b(enfoque|angle|visual|estilo|beat|guion|roteiro)\b", clean_text):
+            await self.handle_fetch_news(chat_id)
+            return
+
         if clean_text in ["/status", "status", "/ping", "ping"]:
             report = await self.build_status_report()
             await self.tg.send_message(chat_id, report)
+            return
+
+        if clean_text in ["/proyectos", "proyectos", "/projetos", "projetos", "/retomar", "retomar", "/projects", "projects", "/resume", "resume"]:
+            await self.handle_list_projects(chat_id)
+            return
+
+        if clean_text.startswith("/qa_auto") or clean_text.startswith("qa_auto"):
+            parts = text.strip().split()
+            slug = parts[1] if len(parts) >= 2 else self.active_project_slug
+            if not slug:
+                await self.tg.send_message(chat_id, "⚠️ Informe o slug: <code>/qa_auto &lt;slug&gt;</code>")
+                return
+            asyncio.create_task(self.handle_agentic_qa(chat_id, slug))
             return
 
         if clean_text in ["/video", "video", "/ultimo", "ultimo", "último", "/último"]:
@@ -1667,7 +2065,164 @@ class EditorialBotDaemon:
             return
 
         # Natural-language requests are handled by the stateful Gemini Agent Brain
-        await self.agent.process_message(chat_id, text, bot=self)
+        await self.agent.process_message(chat_id, text, bot=self, image_bytes=image_bytes)
+
+    async def handle_cloud_queue(self, chat_id: int):
+        """Lists pending Instagram/YouTube cloud-scheduled jobs from GCS bucket."""
+        await self.tg.send_message(chat_id, "☁️ <i>Consultando fila na nuvem (GCS)...</i>")
+        try:
+            jobs = await asyncio.to_thread(list_cloud_queue)
+            if not jobs:
+                await self.tg.send_message(chat_id, "📭 <b>Fila na nuvem vazia.</b> Nenhum Reel pendente em <code>gs://contechsto-ig-staging-506220/scheduled/</code>.")
+                return
+            lines = ["☁️ <b>Fila Agendada na Nuvem (IG + YT):</b>\n"]
+            for j in jobs:
+                lines.append(
+                    f"• <code>{html.escape(j.get('slug', j.get('job_id', '')))}</code> ({j.get('locale', '')})\n"
+                    f"  ⏰ <code>{j.get('publish_at', '')}</code> | Status: <code>{j.get('status', 'pending')}</code>"
+                )
+            await self.tg.send_message(chat_id, "\n".join(lines))
+        except Exception as e:
+            await self.tg.send_message(chat_id, f"❌ <b>Erro ao consultar fila na nuvem:</b> <pre>{html.escape(str(e))}</pre>")
+
+    async def handle_schedule_to_cloud(self, chat_id: int, slug: str, schedule_date_iso: Optional[str] = None):
+        """Uploads base + locales to YouTube (with publishAt) and GCS scheduled/ bucket (for Cloud Scheduler IG)."""
+        base_slug = slug.split("/locales/")[0]
+        pdir = PROJECTS_DIR / base_slug
+        bf = pdir / "beats.json"
+        if not bf.exists():
+            await self.tg.send_message(chat_id, f"⚠️ Projeto <code>{html.escape(base_slug)}</code> não encontrado.")
+            return
+
+        bdata = json.loads(bf.read_text(encoding="utf-8"))
+        sched_date = schedule_date_iso or str(bdata.get("scheduled_release_date") or "").strip() or get_next_available_slot(PROJECTS_DIR)
+        _, needs_rerender = assign_release_slot(pdir, sched_date, projects_dir=PROJECTS_DIR)
+        if needs_rerender:
+            await self.tg.send_message(
+                chat_id,
+                f"🔄 Data do vídeo ajustada para <code>{sched_date}</code>. Re-renderizando antes de enviar à nuvem..."
+            )
+            await self.handle_render_video(chat_id, base_slug)
+            for loc in ("en_us", "es_mx"):
+                if (pdir / "locales" / loc / "beats.json").exists():
+                    await self.handle_render_video(chat_id, f"{base_slug}/locales/{loc}")
+
+        utc_iso = _brt_noon_to_utc_iso(sched_date)
+        targets = [base_slug] if "/locales/" not in slug else [slug]
+        if "/locales/" not in slug:
+            for loc in ("en_us", "es_mx"):
+                if (pdir / "locales" / loc / "beats.json").exists():
+                    targets.append(f"{base_slug}/locales/{loc}")
+
+        await self.tg.send_message(
+            chat_id,
+            f"☁️ <b>Agendando {len(targets)} variante(s) na nuvem para <code>{sched_date} 12:00 BRT</code>...</b>"
+        )
+        ok_list, err_list = [], []
+        for t_slug in targets:
+            try:
+                yt_res = await upload_video_to_youtube(
+                    t_slug,
+                    privacy_status="private",
+                    gemini_client=self.researcher.gemini_client,
+                    publish_at=utc_iso,
+                )
+                await enqueue_yt_release(t_slug, sched_date, yt_res)
+                await enqueue_ig_release(t_slug, sched_date, gemini_client=self.researcher.gemini_client)
+                ok_list.append(t_slug)
+            except Exception as e:
+                err_list.append(f"{t_slug}: {e}")
+
+        if ok_list:
+            mark_cloud_scheduled(pdir, True)
+
+        msg = (
+            f"✅ <b>Agendamento na Nuvem Concluído (<code>{sched_date} 12:00 BRT</code>)</b>\n"
+            f"• <b>Agendados (YT + IG):</b> <code>{', '.join(ok_list) or 'Nenhum'}</code>\n"
+            f"💡 <i>Você já pode desligar o computador — o YouTube e o Cloud Scheduler publicarão automaticamente.</i>"
+        )
+        if err_list:
+            msg += "\n⚠️ <b>Avisos:</b>\n<pre>" + html.escape("\n".join(err_list)[:500]) + "</pre>"
+        await self.tg.send_message(chat_id, msg)
+
+    async def handle_release_agenda(self, chat_id: int):
+        """Displays the Mon-Fri 12:00 BRT release schedule and next free slot."""
+        items = get_schedule_overview(PROJECTS_DIR)
+        next_slot = get_next_available_slot(PROJECTS_DIR)
+        now_br = now_brazil().strftime("%Y-%m-%d %H:%M BRT")
+
+        lines = [
+            f"📅 <b>Agenda de Releases (Seg–Sex 12:00 BRT)</b>",
+            f"🕒 <i>Agora: {now_br}</i>",
+            f"🆕 <b>Próximo slot livre:</b> <code>{next_slot} 12:00 BRT</code>\n",
+        ]
+        if not items:
+            lines.append("<i>Nenhum projeto pendente ou agendado.</i>")
+        else:
+            for it in items:
+                sdate = it["scheduled_date"] or "<i>sem slot</i>"
+                cdate = it["creation_date"] or "<i>sem data</i>"
+                match_icon = "✅" if it["date_matches"] else "⚠️ re-render"
+                yt_icon = "✅" if it["yt_published"] else "⏳"
+                ig_icon = "✅" if it["ig_published"] else "⏳"
+                lines.append(
+                    f"• <code>{html.escape(it['slug'])}</code>\n"
+                    f"  Slot: <code>{sdate}</code> | Vídeo: <code>{cdate}</code> ({match_icon}) | YT:{yt_icon} IG:{ig_icon}"
+                )
+        await self.tg.send_message(chat_id, "\n".join(lines))
+
+    async def publish_due_release(self, chat_id: int, item: Dict[str, Any]):
+        """Verifies date match (re-rendering if needed) and publishes only missing YT/IG targets."""
+        from .cloud_queue import is_slug_in_cloud_ig
+
+        slug = item["slug"]
+        sched = item["scheduled_date"]
+        targets = [slug]
+        for loc in ("en_us", "es_mx"):
+            if (PROJECTS_DIR / slug / "locales" / loc / "beats.json").exists():
+                targets.append(f"{slug}/locales/{loc}")
+
+        pending_yt = [t for t in targets if not (PROJECTS_DIR / t / "youtube_publish.json").exists()]
+        pending_ig = []
+        for t in targets:
+            if (PROJECTS_DIR / t / "instagram_publish.json").exists():
+                continue
+            if await asyncio.to_thread(sync_cloud_ig_receipt, t):
+                continue
+            if await asyncio.to_thread(is_slug_in_cloud_ig, t):
+                continue
+            pending_ig.append(t)
+
+        if not pending_yt and not pending_ig:
+            logger.info(f"Skipping due release {slug} ({sched}): all YT/IG targets already scheduled/published.")
+            return
+
+        await self.tg.send_message(
+            chat_id,
+            f"⏰ <b>Release local pendente (<code>{sched} 12:00 BRT</code>):</b> <code>{html.escape(slug)}</code>\n"
+            f"• <b>YT pendente:</b> <code>{', '.join(pending_yt) or 'Nenhum'}</code>\n"
+            f"• <b>IG pendente:</b> <code>{', '.join(pending_ig) or 'Nenhum'}</code>\n"
+            f"💡 <i>Não publicado automaticamente ao ligar o PC. Use</i> <code>agendar na nuvem</code> <i>ou</i> <code>publicar {html.escape(slug)}</code>."
+        )
+
+    async def _release_scheduler_loop(self):
+        """Background loop checking every 60s for due Mon-Fri 12:00 BRT releases."""
+        while True:
+            try:
+                await asyncio.sleep(60.0)
+                if not self.allowed_user_id:
+                    continue
+                chat_id = int(self.allowed_user_id)
+                for item in get_due_releases(PROJECTS_DIR):
+                    key = f"{item['slug']}:{item['scheduled_date']}"
+                    if key in self._dispatched_releases:
+                        continue
+                    self._dispatched_releases.add(key)
+                    asyncio.create_task(self.publish_due_release(chat_id, item))
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.warning(f"Release scheduler loop error: {e}")
 
     async def run(self):
         logger.info("Iniciando Bot Editorial Científico...")
@@ -1676,6 +2231,8 @@ class EditorialBotDaemon:
         logger.info(f"Bot conectado como @{bot_username}. Usuário autorizado: {self.allowed_user_id}")
 
         await self.register_commands()
+        self._dispatched_releases: set = set()
+        asyncio.create_task(self._release_scheduler_loop())
 
         if self.allowed_user_id and self.active_project_slug:
             try:

@@ -61,12 +61,18 @@ class PromptDidacticReviewer:
                 "animation_summary": b.get("animation_summary", ""),
                 "scene_description": b.get("scene_description", ""),
                 "minimax_prompt": b.get("minimax_prompt", ""),
+                "geo_context": b.get("geo_context"),
             }
             for b in beats
         ]
 
+        from .taste_engine import TasteEngine
+        memory_block = TasteEngine().get_prompt_memory_block(refresh=True)
+
         prompt = f"""Você é o Agente Revisor de Fidelidade Didática do estúdio Sundiall.
 Sua única função é revisar TODOS os prompts e descrições visuais ANTES de serem enviados ao chat ou aos modelos de imagem/vídeo.
+
+{memory_block}
 
 Notícia / Tema: "{topic_title}"
 Direção Visual / Estética Escolhida: "{vis_label}"
@@ -78,6 +84,8 @@ CRITÉRIOS RÍGIDOS DE REVISÃO (APLICAR A CADA BEAT):
 4. **Surrealismo e Distopia São Bem-Vindos, Sem Abstração**: O estilo surrealista e distópico é fomentado e permitido na estética/atmosfera/iluminação/escala, MAS as imagens e animações DEVEM descrever as ações e os objetos reais da narrativa — nunca representações simbólicas ou abstrações deles.
 5. **100% Sem Texto, Números ou Gráficos**: `scene_description` e `minimax_prompt` em inglês NÃO podem conter palavras, letras, dígitos, porcentagens ou gráficos com números.
 6. **Formato MiniMax Preservado**: Mantenha o cabeçalho obrigatório `For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\\n\\nintegrated_multimodal_description: [Shot 1] ...\\noverall_soundscape: N/A\\nnon_diegetic_music: N/A`.
+7. **Orçamento FLUX.1 [schnell] (1 Ação + Máx. 2–3 Objetos)**: Em `scene_description`, descreva no máximo 45–55 palavras: 1 sujeito principal, 1 ação central clara e no máximo 2 a 3 objetos essenciais bem separados (elimine micro-props secundários de fundo e não use `#HEX` nem palavras negativas como `no text`).
+8. **Proibido Física Invertida, Fotografía ou Câmeras Expansivas**: NUNCA use `photograph`, `photorealistic`, `upside down`, `inverted` (ex.: oceano embaixo e fundo do mar no topo) ou splits multi-nível complexos. Em `minimax_prompt`, escolha APENAS 1 dos 4 micro-movimentos seguros em 2D (`stationary_breathing`, `zoom_in_slow`, `single_object_gentle_shift`, `subtle_light_pulse`), evitando `zoom_out` ou `pan` que forcem o modelo a inventar bordas novas.
 
 Beats para revisar:
 {json.dumps(review_input, ensure_ascii=False, indent=2)}
@@ -88,6 +96,7 @@ Retorne ESTRITAMENTE um JSON array com os {len(review_input)} objetos revisados 
 - "animation_summary": breve descrição em PT-BR (1 frase curta) da animação proposta a partir do fotograma
 - "scene_description": prompt visual revisado em inglês (9:16, literal, didático, sem texto/números)
 - "minimax_prompt": prompt MiniMax revisado em inglês no formato obrigatório
+- "geo_context": null OU {{"mode": "globe"|"map", "hub": "<lugar opcional>", "connections": ["..."], "tilt_deg": 0, "center_lon": -45, "center_lat": 15, "highlight_brazil_nordeste": false}} — OBRIGATÓRIO se o beat mostrar a Terra, hemisférios, continentes, mapas ou rotas.
 
 Retorne ÚNICAMENTE o JSON."""
 
@@ -117,6 +126,8 @@ Retorne ÚNICAMENTE o JSON."""
                     b["scene_description"] = rev["scene_description"]
                 if rev.get("minimax_prompt"):
                     b["minimax_prompt"] = rev["minimax_prompt"]
+                if "geo_context" in rev and rev["geo_context"]:
+                    b["geo_context"] = rev["geo_context"]
             logger.info(f"PromptDidacticReviewer reviewed {len(by_id)}/{len(beats)} beats for '{topic_title}'.")
         except Exception as e:
             logger.warning(f"PromptDidacticReviewer fallback (keeping original prompts): {e}")
@@ -137,8 +148,13 @@ Retorne ÚNICAMENTE o JSON."""
         if not prompt_text or not prompt_text.strip():
             return prompt_text
 
+        from .taste_engine import TasteEngine
+        memory_block = TasteEngine().get_prompt_memory_block(refresh=True)
+
         prompt = f"""You are the Didactic Fidelity Prompt Reviewer for Sundiall Editorial.
 Review the following FLUX image prompt before sending it to the image generator.
+
+{memory_block}
 
 Topic: "{topic_title}"
 Beat Narration: "{narration}"

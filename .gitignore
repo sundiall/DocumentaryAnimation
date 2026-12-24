@@ -51,7 +51,8 @@ sundiall_digital.jpg
 
 # Generated Media, Projects & Runtime Logs
 projects/
-bot_daemon*.log
+*.log*
+bot_daemon*.log*
 shared/editorial_bot/bot_session.json
 projects/261130_tec_tv_black_friday/
 projects/261130_retomada-da-pauta-vacina-terap-utica-co/
@@ -67,3 +68,13 @@ projects/261210_tech-neuralese-ia/
 projects/261211_ia-apocalipse-hacker/
 projects/261214_tech-neuronio-chip-ia-biologica/
 projects/261215_tech-ia-falida-venda-chats/
+projects/261216_openai-problema-matematico-milhao/
+projects/261217_gemini-titanium-cem-falhas-zero-day/
+projects/261218_supermaterial-bacterias-substituto-plastico/
+projects/261219_co2-ar-plastico-reciclavel/
+projects/261219_tonga-energia-vulcao-submarino/
+projects/261221_luz-uv-destroi-quimicos-eternos-pfas/
+projects/261221_noticias-falsas-de-navidad-e/
+projects/261222_ciencia-natal-fisica-papai-noel/
+projects/261222_tempestades-inverno-natal-eua-fisica-hemisferios/
+projects/261225_robos-humanoides-sem-pernas/

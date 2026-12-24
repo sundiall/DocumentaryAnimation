@@ -50,9 +50,9 @@ FLUX.1 is a **flow matching** architecture. Unlike legacy Stable Diffusion model
 3. **Geometric & Kinetic Elements**:
    `"framed by clean Constructivist diagonal axes, figurative and didactic Bauhaus geometry depicting recognizable real-world elements, and kinetic trajectory vectors with crisp scissor-cut edges..."`
 4. **Color Palette & Lighting**:
-   `"set against a solid flat {e.g. deep blueprint navy / warm kraft cream} paper background, illuminated by directional overhead studio lighting with soft diffused drop shadows under each physical layer..."`
-5. **Composition & Textless/Numberless Mandate**:
-   `"high-contrast graphic silhouette, minimal clean composition, completely textless and numberless, no words, no letters, no digits, no numbers, no data charts, no typography, no watermarks."`
+   `"set against a solid flat {e.g. deep slate teal / warm cream} uncoated paper background, illuminated by directional studio lighting with subtle physical paper drop shadows..."`
+5. **Composition & Clean Surfaces Mandate (Positive-Only — see `flux-schnell-sundiall`)**:
+   `"completely flat 2D graphic silhouette, minimal clean composition, clean graphic surfaces, blank minimalist backdrop, pure visual storytelling."` (Keep total `t5xxl` prompt **50–75 words**, zero `#HEX` codes, zero negative-word lists.)
 
 ---
 

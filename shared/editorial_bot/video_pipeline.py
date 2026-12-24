@@ -94,34 +94,37 @@ class VideoPipelineRunner:
     @staticmethod
     def _strip_text_and_numbers(text: str) -> str:
         """
-        Removes quoted text, standalone numbers, digits, percentages, and chart/graph cues
-        so FLUX and MiniMax never render numbers or text (which belong in Remotion code).
+        Removes quoted text, aspect-ratio digits, standalone numbers, digits, percentages,
+        and stray colons so FLUX and MiniMax never render numbers, text, or broken punctuation.
         """
         import re
-        cleaned = re.sub(r'["“”\'][^"“”\']*["“”\']', '', text)
+        cleaned = re.sub(r'\b\d+:\d+\b', '', text)
+        cleaned = re.sub(r'["“”\'][^"“”\']*["“”\']', '', cleaned)
         cleaned = re.sub(r'\b\d+(?:[.,]\d+)?%?\b', '', cleaned)
+        cleaned = re.sub(r'\s+:\s+', ' ', cleaned)
         return re.sub(r'\s+', ' ', cleaned).strip()
+
+    @staticmethod
+    def _hex_to_color_name(hex_color: str) -> str:
+        mapping = {
+            "#0E2A2F": "deep slate teal",
+            "#112233": "deep blueprint navy",
+            "#0F2922": "deep forest green",
+            "#1A1A1A": "charcoal black",
+            "#F4F1EA": "warm cream",
+        }
+        return mapping.get((hex_color or "").strip().upper(), "deep slate teal")
 
     def build_clean_asset_prompt(self, beat_data: Dict[str, Any], style_block: str, scene_override: Optional[str] = None) -> str:
         """
-        Builds a Sundiall-style FLUX prompt synthesizing Constructivism,
-        Precisionism, and Bauhaus in natural language descriptive prose.
-        Produces full-bleed 9:16 vertical textless/numberless/chart-free graphic assets.
+        Builds a compact Sundiall FLUX.1 [schnell] prompt via the shared TasteEngine contract.
         """
+        from .taste_engine import build_sundiall_flux_prompt
+
         raw_scene = scene_override if scene_override is not None else beat_data.get("scene_description", "")
         scene = self._strip_text_and_numbers(raw_scene)
-
-        if "full-bleed 9:16" in scene.lower():
-            return scene
-
-        bg_color = beat_data.get("bg_color", "#1A1A1A")
-        return (
-            f"A full-bleed 9:16 vertical tactile editorial paper-cut illustration depicting {scene}. "
-            f"Clean recognizable real-world shapes with crisp paper edges, set against a solid flat {bg_color} paper background, "
-            f"illuminated by soft directional studio lighting casting realistic physical paper drop shadows. "
-            f"Simple high-contrast didactic composition, "
-            f"completely textless, numberless, and chart-free, no words, no letters, no digits, no numbers, no data charts, no typography, no labels, no watermarks."
-        )
+        bg_name = self._hex_to_color_name(beat_data.get("bg_color", "#1A1A1A"))
+        return build_sundiall_flux_prompt(scene, bg_color_name=bg_name)
 
     def _get_history_dir(self, slug: str, beat_id: str) -> Path:
         hist_dir = PROJECTS_DIR / slug / "keyframes" / "history" / beat_id
@@ -249,11 +252,18 @@ class VideoPipelineRunner:
                     pt = await geocode_place(target)
                     if pt:
                         conn_pts.append(pt)
+                raw_bbox = geo_ctx.get("bbox")
+                bbox = tuple(float(x) for x in raw_bbox) if isinstance(raw_bbox, list) and len(raw_bbox) == 4 else (-105.0, -35.0, 25.0, 58.0)
                 await generate_geopolitical_reference_map(
                     output_path=out_ref,
+                    bbox=bbox,
                     highlight_brazil_nordeste=bool(geo_ctx.get("highlight_brazil_nordeste", False)),
                     hub_point=hub_pt,
                     connections=conn_pts or None,
+                    mode=str(geo_ctx.get("mode") or "map"),
+                    tilt_deg=float(geo_ctx.get("tilt_deg") or 0.0),
+                    center_lon=float(geo_ctx.get("center_lon") if geo_ctx.get("center_lon") is not None else -45.0),
+                    center_lat=float(geo_ctx.get("center_lat") if geo_ctx.get("center_lat") is not None else 15.0),
                 )
             return out_ref if out_ref.exists() else None
         return None
@@ -262,7 +272,9 @@ class VideoPipelineRunner:
         self,
         slug: str,
         beat_id: str,
-        prompt_override: Optional[str] = None
+        prompt_override: Optional[str] = None,
+        reference_image_override: Optional[Path] = None,
+        denoise_override: Optional[float] = None,
     ) -> Optional[Path]:
         """
         Generates or rerolls a specific beat keyframe using local ComfyUI,
@@ -308,19 +320,20 @@ class VideoPipelineRunner:
 
         if prompt_override:
             clean_override = self._strip_text_and_numbers(prompt_override)
-            if "full-bleed 9:16" in clean_override.lower() or len(clean_override) > 180:
+            if "bauhaus" in clean_override.lower() or len(clean_override.split()) >= 35:
                 prompt = clean_override
             else:
                 prompt = (
-                    f"A full-bleed 9:16 vertical tactile editorial paper illustration in Constructivist, Precisionist, and figurative, didactic Bauhaus style with recognizable real-world elements depicting {clean_override}. "
-                    f"Set against a solid flat paper background, soft directional studio lighting, physical paper drop shadows, "
-                    f"completely textless, numberless, and chart-free, no words, no letters, no digits, no numbers, no data charts, no watermarks."
+                    f"Full-bleed edge-to-edge flat 2D Bauhaus constructivist paper-cut illustration, Precisionist geometry, "
+                    f"depicting {clean_override}. "
+                    f"Crisp scissor-cut matte paper layers, solid flat warm cream and deep teal paper background, "
+                    f"subtle physical paper drop shadows, clean graphic surfaces."
                 )
         else:
             prompt = self.build_clean_asset_prompt(target_beat, style_block)
 
-        geo_ref_path = await self._resolve_geo_reference(slug, target_beat)
-        denoise = float(target_beat.get("geo_denoise", 0.38))
+        geo_ref_path = reference_image_override or await self._resolve_geo_reference(slug, target_beat)
+        denoise = float(denoise_override) if denoise_override is not None else float(target_beat.get("geo_denoise", 0.38))
 
         if geo_ref_path and target_beat.get("geo_direct", False):
             shutil.copy2(geo_ref_path, version_img)
@@ -356,6 +369,88 @@ class VideoPipelineRunner:
             self._sync_beat_flux_prompt(beats_file, beat_id, prompt)
             return out_img
         return None
+
+    async def generate_keyframe_candidates(
+        self,
+        slug: str,
+        beat_id: str,
+        prompt_override: Optional[str] = None,
+        count: int = 3,
+        reference_image_override: Optional[Path] = None,
+        denoise_override: float = 0.55,
+    ) -> Tuple[List[Path], str]:
+        """Generates `count` candidate seeds (optionally img2img from reference_image_override) for Best-of-N selection."""
+        project_dir = PROJECTS_DIR / slug
+        beats_file = project_dir / "beats.json"
+        if not beats_file.exists():
+            return [], ""
+        data = json.loads(beats_file.read_text(encoding="utf-8"))
+        target_beat = next((b for b in data.get("beats", []) if b.get("id") == beat_id), None)
+        if not target_beat:
+            return [], ""
+
+        if prompt_override:
+            clean_override = self._strip_text_and_numbers(prompt_override)
+            prompt = clean_override if ("bauhaus" in clean_override.lower() or len(clean_override.split()) >= 35) else (
+                f"Full-bleed edge-to-edge flat 2D Bauhaus constructivist paper-cut illustration, Precisionist geometry, "
+                f"depicting {clean_override}. Crisp scissor-cut matte paper layers, solid flat warm cream and deep teal paper background, clean graphic surfaces."
+            )
+        else:
+            prompt = self.build_clean_asset_prompt(target_beat, data.get("style_block", ""))
+
+        hist_dir = self._get_history_dir(slug, beat_id)
+        ref_img = reference_image_override or await self._resolve_geo_reference(slug, target_beat)
+        denoise = float(denoise_override) if reference_image_override else float(target_beat.get("geo_denoise", 0.38))
+
+        candidates: List[Path] = []
+        for idx in range(1, count + 1):
+            cand_path = hist_dir / f"cand_{idx}.png"
+            cand_path.unlink(missing_ok=True)
+            ok = await self.comfy_client.generate_image(
+                prompt=prompt,
+                output_file=cand_path,
+                width=576,
+                height=1024,
+                reference_image=ref_img,
+                denoise=denoise,
+            )
+            if ok and cand_path.exists():
+                candidates.append(cand_path)
+            await asyncio.sleep(0.05)
+        return candidates, prompt
+
+    def promote_keyframe_candidate(self, slug: str, beat_id: str, candidate_path: Path, prompt: str) -> Optional[Path]:
+        """Archives the winning Best-of-N candidate as the next active version in keyframes/history/."""
+        if not candidate_path.exists():
+            return None
+        project_dir = PROJECTS_DIR / slug
+        beats_file = project_dir / "beats.json"
+        out_img = project_dir / "keyframes" / f"{beat_id}.png"
+        out_img.parent.mkdir(parents=True, exist_ok=True)
+
+        v_data = self._load_versions(slug, beat_id)
+        hist_dir = self._get_history_dir(slug, beat_id)
+        new_version_num = len(v_data.get("versions", [])) + 1
+        version_img = hist_dir / f"v{new_version_num}.png"
+        shutil.copy2(candidate_path, version_img)
+        shutil.copy2(candidate_path, out_img)
+
+        for prev in v_data.get("versions", []):
+            if prev.get("status") == "active":
+                prev["status"] = "replaced"
+        v_data["versions"].append({
+            "version": new_version_num,
+            "file": f"v{new_version_num}.png",
+            "prompt": prompt,
+            "timestamp": datetime.datetime.now().isoformat(),
+            "status": "active",
+        })
+        v_data["active_version"] = new_version_num
+        self._save_versions(slug, beat_id, v_data)
+        self._invalidate_stale_clips(project_dir, beat_id)
+        if beats_file.exists():
+            self._sync_beat_flux_prompt(beats_file, beat_id, prompt)
+        return out_img
 
     async def generate_all_keyframes(
         self,
@@ -448,7 +543,11 @@ class VideoPipelineRunner:
             if proc.returncode == 0 and output_mp4.exists():
                 return output_mp4
             err_msg = stderr.decode("utf-8", errors="ignore").strip() or stdout.decode("utf-8", errors="ignore").strip()
-            self.last_render_error = err_msg[-600:] if err_msg else f"Exit code {proc.returncode}"
+            # Keep both head (actual Remotion error) and tail if long
+            if len(err_msg) > 900:
+                self.last_render_error = err_msg[:450] + "\n...\n" + err_msg[-450:]
+            else:
+                self.last_render_error = err_msg or f"Exit code {proc.returncode}"
             logger.error(f"Remotion render failed for {slug}: {self.last_render_error}")
             return None
 
@@ -462,6 +561,7 @@ class VideoPipelineRunner:
         slug: str,
         beat_id: str,
         on_progress: Optional[Callable[[str], Awaitable[None]]] = None,
+        prompt_override: Optional[str] = None,
     ) -> Optional[Path]:
         """
         Generates a ~5s animated video clip from the approved keyframe for beat_id
@@ -485,7 +585,7 @@ class VideoPipelineRunner:
             self.last_minimax_error = f"Beat {beat_id} não encontrado em beats.json"
             return None
 
-        minimax_prompt = target_beat.get("minimax_prompt", "").strip()
+        minimax_prompt = (prompt_override or target_beat.get("minimax_prompt", "")).strip()
         if not minimax_prompt:
             scene = self._strip_text_and_numbers(target_beat.get("scene_description", "tactile paper collage"))
             minimax_prompt = (
@@ -503,6 +603,15 @@ class VideoPipelineRunner:
                     body = body.replace("[Shot 1]", "__SHOT1__").replace("<Picture 1>", "__PIC1__").replace("9:16", "__AR__")
                     body = self._strip_text_and_numbers(body)
                     body = body.replace("__SHOT1__", "[Shot 1]").replace("__PIC1__", "<Picture 1>").replace("__AR__", "9:16")
+                    if "strict 2d plane" not in body.lower():
+                        lock_2d = (
+                            "A flat 2D paper-cut illustration faithfully reproducing the exact style and flat color palette of <Picture 1>, "
+                            "maintaining a strict 2D plane with zero 3D depth, no volumetric lighting, and no 3D morphing."
+                        )
+                        if "[Shot 1]" in body:
+                            body = body.replace("[Shot 1]", f"[Shot 1] {lock_2d}", 1)
+                        else:
+                            body = f"[Shot 1] {lock_2d} {body}"
                     sanitized_lines.append(f"integrated_multimodal_description: {body}")
                 else:
                     sanitized_lines.append(line)

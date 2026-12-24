@@ -1284,6 +1284,142 @@ class TestEditorialBotRegressions(unittest.TestCase):
         self.assertIn("server", reviewed[0]["scene_description"])
         self.assertIn("técnico", reviewed[0]["visual_explanation_pt"])
 
+    def test_37_more_pautas_and_strict_sci_tech_feeds(self):
+        """NewsCurator must strictly focus on Science/Tech/Engineering and exclude seen links; bot must route 'hazme más pautas'."""
+        from shared.editorial_bot.news_curator import FEEDS, NewsCurator
+        from shared.editorial_bot import bot as bot_mod
+
+        feed_names = " ".join(f["name"] for f in FEEDS)
+        self.assertNotIn("Economia", feed_names)
+        self.assertNotIn("(World)", feed_names)
+        self.assertIn("Ciência", feed_names)
+        self.assertIn("Tecnologia", feed_names)
+
+        with patch.dict(os.environ, {"GEMINI_API_KEY": "test-key"}):
+            curator = NewsCurator()
+        fake_news = [
+            {"title": "Quantum Processor Milestone", "snippet": "...", "source": "MIT", "region": "Global", "pubDate": "", "link": "https://seen-link"},
+            {"title": "Solid State Battery Density", "snippet": "...", "source": "IEEE", "region": "Global", "pubDate": "", "link": "https://b"},
+            {"title": "Orbital Telescope Mirror", "snippet": "...", "source": "ScienceDaily", "region": "Global", "pubDate": "", "link": "https://c"},
+            {"title": "Neuromorphic Chip Cooling", "snippet": "...", "source": "Ars", "region": "Global", "pubDate": "", "link": "https://d"},
+            {"title": "Fusion Tokamak Magnet", "snippet": "...", "source": "BBC", "region": "Global", "pubDate": "", "link": "https://e"},
+            {"title": "Photonic Interconnect Fabric", "snippet": "...", "source": "Google", "region": "Global", "pubDate": "", "link": "https://f"},
+            {"title": "CRISPR Prime Editing Delivery", "snippet": "...", "source": "ScienceDaily", "region": "Global", "pubDate": "", "link": "https://g"},
+        ]
+        curator.fetch_real_news = AsyncMock(return_value=fake_news)
+        fake_resp = MagicMock()
+        fake_resp.text = json.dumps([
+            {"id": "topic_1", "slug": "sci-battery", "title": "Solid State Battery Density", "summary": "S1", "viral_stats": "V1", "source_link": "https://b"},
+        ])
+        curator.gemini_client = MagicMock()
+        curator.gemini_client.models.generate_content.return_value = fake_resp
+
+        asyncio.run(curator.get_yesterday_news_proposals(excluded_links=["https://seen-link"]))
+        prompt_sent = curator.gemini_client.models.generate_content.call_args.kwargs["contents"]
+        self.assertNotIn("https://seen-link", prompt_sent)
+        self.assertIn("ESTRITAMENTE de **Ciência, Tecnologia ou Engenharia**", prompt_sent)
+
+        b = bot_mod.EditorialBotDaemon.__new__(bot_mod.EditorialBotDaemon)
+        b.allowed_user_id = "123"
+        b.current_state = "STAGE_1_TOPICS"
+        b.handle_fetch_news = AsyncMock()
+        b.agent = MagicMock()
+        b.agent.process_message = AsyncMock()
+
+        asyncio.run(b.handle_text_message({"chat": {"id": 123}, "from": {"id": 123}, "text": "hazme más pautas"}))
+        asyncio.run(b.handle_text_message({"chat": {"id": 123}, "from": {"id": 123}, "text": "dame otras"}))
+        self.assertEqual(b.handle_fetch_news.await_count, 2)
+        b.agent.process_message.assert_not_awaited()
+
+    def test_38_gnews_url_resolution_in_curator_and_publisher(self):
+        """Google News wrapper URLs must be decoded to the real publisher URL in both NewsCurator and _probe_url_sync."""
+        from shared.editorial_bot import news_curator as nc_mod
+        from shared.editorial_bot import youtube_publisher as yp_mod
+
+        html_sample = '<c-wiz data-n-a-sg="SIG123" data-n-a-ts="1700000000" data-n-a-id="CBMiTest"></c-wiz>'
+        body = nc_mod._decode_gnews_batchexecute(html_sample)
+        self.assertIsNotNone(body)
+        self.assertIn("f.req=", body)
+
+        batch_resp = ')]}\'\n[["wrb.fr","Fbv4je","[\\"garturlres\\",\\"https://aeroin.net/real-article/\\"]",null,null,null,"generic"]]'
+        decoded = nc_mod._extract_garturlres(batch_resp)
+        self.assertEqual(decoded, "https://aeroin.net/real-article/")
+
+        gnews_url = "https://news.google.com/rss/articles/CBMiTest?oc=5"
+        with patch.object(nc_mod, "resolve_real_url_sync", return_value="https://aeroin.net/real-article/") as mock_res:
+            fake_resp = MagicMock()
+            fake_resp.status = 200
+            fake_resp.geturl.return_value = "https://aeroin.net/real-article/"
+            fake_resp.read.return_value = b"<html><title>Real Article</title></html>"
+            fake_resp.__enter__ = MagicMock(return_value=fake_resp)
+            fake_resp.__exit__ = MagicMock(return_value=False)
+            with patch("urllib.request.urlopen", return_value=fake_resp) as mock_open:
+                final = yp_mod._probe_url_sync(gnews_url)
+                self.assertEqual(final, "https://aeroin.net/real-article/")
+                mock_res.assert_called_once()
+                self.assertEqual(mock_open.call_args.args[0].full_url, "https://aeroin.net/real-article/")
+
+    def test_39_reroll_uses_new_flow_and_clips_have_accept_reroll_buttons(self):
+        """Keyframe reroll must use _deliver_single_keyframe_photo (no prompt dump) and generated clips must include accept/reroll buttons."""
+        from shared.editorial_bot import bot as bot_mod
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj_root = Path(tmp)
+            slug = "261218_test-reroll"
+            pdir = proj_root / slug
+            (pdir / "keyframes").mkdir(parents=True)
+            (pdir / "clips").mkdir(parents=True)
+            img = pdir / "keyframes" / "beat-02.png"
+            img.write_bytes(b"png")
+            clip = pdir / "clips" / "beat-02.mp4"
+            clip.write_bytes(b"mp4")
+            (pdir / "beats.json").write_text(json.dumps({
+                "beats": [
+                    {"id": "beat-01", "title": "B1", "narration": "N1", "animation_summary": "A1"},
+                    {"id": "beat-02", "title": "B2", "narration": "N2", "animation_summary": "A2"},
+                ]
+            }), encoding="utf-8")
+
+            with patch.object(bot_mod, "PROJECTS_DIR", proj_root):
+                b = bot_mod.EditorialBotDaemon.__new__(bot_mod.EditorialBotDaemon)
+                b.approved_beats = {slug: {"beat-02"}}
+                b.approved_clips = {}
+                b._slug_aliases = {}
+                b.active_clip_tasks = {}
+                b.clip_task_status = {}
+                b._minimax_semaphore = asyncio.Semaphore(1)
+                b.agent = MagicMock()
+                b.taste_engine = MagicMock()
+                b.tg = MagicMock()
+                b.tg.send_message = AsyncMock(return_value={"message_id": 1})
+                b.tg.edit_message_text = AsyncMock()
+                b.tg.send_photo = AsyncMock(return_value={"message_id": 2})
+                b.tg.send_video = AsyncMock(return_value={"message_id": 3})
+                b.video_pipeline = MagicMock()
+                b.video_pipeline.generate_single_keyframe = AsyncMock(return_value=img)
+                b.video_pipeline.get_keyframe_versions.return_value = {"active_version": 2, "versions": [{"version": 1}, {"version": 2}]}
+                b.video_pipeline.generate_minimax_clip = AsyncMock(return_value=clip)
+                b.video_pipeline.last_minimax_error = ""
+
+                asyncio.run(b.handle_reroll_keyframe(123, slug, "beat-02"))
+                caption = b.tg.send_photo.call_args.kwargs["caption"]
+                self.assertIn("Beat 2/2", caption)
+                self.assertIn("Animação proposta", caption)
+                self.assertIn("A2", caption)
+                # Must not auto-dump the full FLUX prompt message
+                sent_texts = [c.args[1] for c in b.tg.send_message.call_args_list]
+                self.assertFalse(any("Prompt FLUX completo" in t for t in sent_texts))
+
+                async def run_clip():
+                    await b.trigger_approve_and_animate(123, slug, "beat-02")
+                    await b.active_clip_tasks[(slug, "beat-02")]
+
+                asyncio.run(run_clip())
+                markup = b.tg.send_video.call_args.kwargs["reply_markup"]
+                callbacks = [btn["callback_data"] for row in markup["inline_keyboard"] for btn in row]
+                self.assertTrue(any("clip_approve:" in c for c in callbacks))
+                self.assertTrue(any("clip_reroll:" in c for c in callbacks))
+
 
 if __name__ == "__main__":
     unittest.main()

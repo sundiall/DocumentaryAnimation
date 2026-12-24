@@ -118,6 +118,9 @@ def _is_soft_404(html_head: str) -> bool:
 
 def _probe_url_sync(url: str, timeout: float = 8.0) -> Optional[str]:
     """Return final accessible URL if HTTP < 400 and no soft-404, else None."""
+    if "news.google.com/" in url:
+        from .news_curator import resolve_real_url_sync
+        url = resolve_real_url_sync(url, timeout=timeout)
     req = urllib.request.Request(
         url,
         headers={
@@ -329,8 +332,17 @@ def _resumable_upload_sync(
     channel_cfg: Dict[str, str],
     privacy_status: str,
     progress_cb: Optional[Callable[[int], None]] = None,
+    publish_at: Optional[str] = None,
 ) -> Dict[str, Any]:
     youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
+
+    effective_privacy = "private" if publish_at else privacy_status
+    status_obj: Dict[str, Any] = {
+        "privacyStatus": effective_privacy,
+        "selfDeclaredMadeForKids": False,
+    }
+    if publish_at:
+        status_obj["publishAt"] = publish_at
 
     body = {
         "snippet": {
@@ -341,10 +353,7 @@ def _resumable_upload_sync(
             "defaultLanguage": channel_cfg["language"],
             "defaultAudioLanguage": channel_cfg["audio_language"],
         },
-        "status": {
-            "privacyStatus": privacy_status,
-            "selfDeclaredMadeForKids": False,
-        },
+        "status": status_obj,
     }
 
     media = MediaFileUpload(
@@ -378,7 +387,8 @@ def _resumable_upload_sync(
         "title": metadata["title"],
         "description": metadata["description"],
         "tags": metadata.get("tags", []),
-        "privacy_status": privacy_status,
+        "privacy_status": effective_privacy,
+        "publish_at": publish_at,
         "channel_name": channel_cfg["name"],
         "channel_handle": channel_cfg["handle"],
     }
@@ -390,6 +400,7 @@ async def upload_video_to_youtube(
     gemini_client: Any = None,
     on_progress: Optional[Callable[[int], Awaitable[None]]] = None,
     force: bool = False,
+    publish_at: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Generate SEO metadata and upload a rendered project video to its YouTube channel."""
     project_dir = PROJECTS_DIR / slug
@@ -434,6 +445,7 @@ async def upload_video_to_youtube(
         channel_cfg,
         privacy_status,
         _sync_progress if on_progress else None,
+        publish_at,
     )
     result["locale"] = locale
     result["slug"] = slug
@@ -442,3 +454,26 @@ async def upload_video_to_youtube(
     receipt_path = project_dir / "youtube_publish.json"
     receipt_path.write_text(json.dumps(result, indent=2, ensure_ascii=False), encoding="utf-8")
     return result
+
+
+def update_youtube_schedule(slug: str, new_publish_at: Optional[str] = None, cancel: bool = False) -> Dict[str, Any]:
+    """Updates or cancels a scheduled YouTube upload's publishAt via YouTube Data API v3."""
+    project_dir = PROJECTS_DIR / slug
+    receipt_path = project_dir / "youtube_publish.json"
+    if not receipt_path.exists():
+        return {"ok": False, "reason": "youtube_publish.json not found"}
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    video_id = receipt.get("video_id")
+    if not video_id:
+        return {"ok": False, "reason": "video_id missing"}
+    locale = detect_locale_from_slug(slug)
+    creds = get_credentials(locale)
+    youtube = build("youtube", "v3", credentials=creds, cache_discovery=False)
+    status_body: Dict[str, Any] = {"privacyStatus": "private", "selfDeclaredMadeForKids": False}
+    if new_publish_at and not cancel:
+        status_body["publishAt"] = new_publish_at
+    youtube.videos().update(part="status", body={"id": video_id, "status": status_body}).execute()
+    receipt["publish_at"] = None if cancel else new_publish_at
+    receipt["privacy_status"] = "private"
+    receipt_path.write_text(json.dumps(receipt, indent=2, ensure_ascii=False), encoding="utf-8")
+    return {"ok": True, "video_id": video_id, "publish_at": receipt["publish_at"]}

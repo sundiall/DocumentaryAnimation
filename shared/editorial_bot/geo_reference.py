@@ -178,6 +178,68 @@ def _apply_tactile_paper_grain(img: Image.Image, strength: int = 12) -> Image.Im
     return Image.merge("RGBA", (br, bg, bb, a))
 
 
+def _project_ortho(
+    lon: float,
+    lat: float,
+    center_lon: float,
+    center_lat: float,
+    tilt_deg: float,
+    cx: float,
+    cy: float,
+    radius: float,
+) -> Tuple[float, float, float]:
+    """Orthographic globe projection returning (px, py, cos_c visibility)."""
+    lam = math.radians(lon)
+    phi = math.radians(lat)
+    lam0 = math.radians(center_lon)
+    phi0 = math.radians(center_lat)
+    d_lam = lam - lam0
+    cos_c = math.sin(phi0) * math.sin(phi) + math.cos(phi0) * math.cos(phi) * math.cos(d_lam)
+    x = math.cos(phi) * math.sin(d_lam)
+    y = math.cos(phi0) * math.sin(phi) - math.sin(phi0) * math.cos(phi) * math.cos(d_lam)
+    if tilt_deg:
+        th = math.radians(tilt_deg)
+        xr = x * math.cos(th) - y * math.sin(th)
+        yr = x * math.sin(th) + y * math.cos(th)
+        x, y = xr, yr
+    return cx + x * radius, cy - y * radius, cos_c
+
+
+def _draw_geojson_globe(
+    draw: ImageDraw.ImageDraw,
+    geom: Dict,
+    center_lon: float,
+    center_lat: float,
+    tilt_deg: float,
+    cx: float,
+    cy: float,
+    radius: float,
+    fill: Tuple[int, int, int, int],
+    outline: Tuple[int, int, int, int],
+    line_width: int = 2,
+):
+    gtype = geom.get("type")
+    coords = geom.get("coordinates", [])
+    polys = [coords] if gtype == "Polygon" else (coords if gtype == "MultiPolygon" else [])
+    for poly in polys:
+        if not poly:
+            continue
+        ring = poly[0]
+        pts = []
+        vis = 0
+        for lon, lat in ring:
+            px, py, cos_c = _project_ortho(lon, lat, center_lon, center_lat, tilt_deg, cx, cy, radius)
+            if cos_c >= 0:
+                vis += 1
+            else:
+                dx, dy = px - cx, py - cy
+                norm = math.hypot(dx, dy) or 1.0
+                px, py = cx + (dx / norm) * radius, cy + (dy / norm) * radius
+            pts.append((px, py))
+        if vis >= 2 and len(pts) >= 3:
+            draw.polygon(pts, fill=fill, outline=outline, width=line_width)
+
+
 async def generate_geopolitical_reference_map(
     output_path: Path,
     bbox: Tuple[float, float, float, float] = (-105.0, -35.0, 25.0, 58.0),
@@ -186,6 +248,10 @@ async def generate_geopolitical_reference_map(
     connections: Optional[List[Tuple[float, float]]] = None,
     width: int = 576,
     height: int = 1024,
+    mode: str = "map",
+    tilt_deg: float = 0.0,
+    center_lon: float = -45.0,
+    center_lat: float = 15.0,
 ) -> Path:
     """
     Generates a simplified 9:16 Constructivist + Precisionist + Bauhaus
@@ -223,13 +289,47 @@ async def generate_geopolitical_reference_map(
         width=max(1, int(1.5 * scale)),
     )
 
-    # 2. Continents Paper-Cutout Layer (matte slate-graphite paper)
+    # 2. Continents Paper-Cutout Layer (map or orthographic globe)
     continents_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     c_draw = ImageDraw.Draw(continents_layer)
     brazil_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
     b_draw = ImageDraw.Draw(brazil_layer)
 
-    if countries:
+    if mode == "globe":
+        cx, cy = width * 0.5, height * 0.46
+        radius = width * 0.38
+        ocean_layer = Image.new("RGBA", (width, height), (0, 0, 0, 0))
+        o_bg = ImageDraw.Draw(ocean_layer)
+        o_bg.ellipse(
+            [cx - radius, cy - radius, cx + radius, cy + radius],
+            fill=(24, 62, 82, 255),
+            outline=(244, 241, 234, 180),
+            width=max(2, int(2.5 * scale)),
+        )
+        canvas = _composite_with_paper_shadow(
+            canvas, ocean_layer, offset=(int(6 * scale), int(10 * scale)), blur_radius=max(4, int(8 * scale)), shadow_alpha=155
+        )
+        if countries:
+            for feat in countries.get("features", []):
+                _draw_geojson_globe(
+                    c_draw,
+                    feat.get("geometry", {}),
+                    center_lon=center_lon,
+                    center_lat=center_lat,
+                    tilt_deg=tilt_deg,
+                    cx=cx,
+                    cy=cy,
+                    radius=radius,
+                    fill=(232, 224, 205, 255),
+                    outline=(26, 26, 26, 180),
+                    line_width=max(1, int(1.5 * scale)),
+                )
+        if abs(tilt_deg) > 0.5:
+            th = math.radians(tilt_deg)
+            ax_len = radius * 1.28
+            dx, dy = math.sin(th) * ax_len, math.cos(th) * ax_len
+            c_draw.line([(cx - dx, cy + dy), (cx + dx, cy - dy)], fill=(230, 57, 70, 210), width=max(2, int(2.5 * scale)))
+    elif countries:
         for feat in countries.get("features", []):
             iso = feat.get("properties", {}).get("ISO_A3", "")
             if iso == "BRA":
