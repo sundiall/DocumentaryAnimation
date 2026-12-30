@@ -1551,6 +1551,50 @@ class TestEditorialBotRegressions(unittest.TestCase):
             self.assertEqual(res["issues"][0]["category"], "pill_dialogue_sync")
             self.assertIn("style_consistency", captured_rem_prompts[0])
 
+    def test_42_telegram_persistent_outbox_flushes_on_recovery(self):
+        import httpx
+        from shared.editorial_bot.telegram_client import TelegramClient
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outbox_file = Path(tmp) / "telegram_outbox.json"
+            audio_file = Path(tmp) / "beat-01.mp3"
+            audio_file.write_bytes(b"ID3test")
+
+            tg = TelegramClient("fake-token", outbox_path=outbox_file)
+
+            async def fail_post(*args, **kwargs):
+                raise httpx.ConnectError("[Errno 11001] getaddrinfo failed")
+
+            tg.client.post = fail_post
+            with patch("shared.editorial_bot.telegram_client.asyncio.sleep", new=AsyncMock()):
+                res_msg = asyncio.run(tg.send_message(123, "Hola offline"))
+                res_aud = asyncio.run(tg.send_audio(123, audio_file, caption="Audio offline"))
+            self.assertIsNone(res_msg)
+            self.assertIsNone(res_aud)
+            self.assertTrue(outbox_file.exists())
+            queued = json.loads(outbox_file.read_text(encoding="utf-8"))
+            self.assertEqual([q["kind"] for q in queued], ["message", "audio"])
+
+            # Simulate restart + internet recovery
+            tg2 = TelegramClient("fake-token", outbox_path=outbox_file)
+            posted_urls = []
+
+            async def ok_post(url, *args, **kwargs):
+                posted_urls.append(url)
+                return MagicMock(status_code=200, json=lambda: {"ok": True, "result": {"message_id": 99}})
+
+            async def ok_get(url, *args, **kwargs):
+                return MagicMock(status_code=200, json=lambda: {"ok": True, "result": []})
+
+            tg2.client.post = ok_post
+            tg2.client.get = ok_get
+            asyncio.run(tg2.get_updates())
+
+            self.assertEqual(len(posted_urls), 2)
+            self.assertTrue(posted_urls[0].endswith("/sendMessage"))
+            self.assertTrue(posted_urls[1].endswith("/sendAudio"))
+            self.assertEqual(json.loads(outbox_file.read_text(encoding="utf-8")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

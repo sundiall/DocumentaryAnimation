@@ -9,6 +9,8 @@ import httpx
 logger = logging.getLogger("telegram_client")
 
 TELEGRAM_CALLBACK_MAX_BYTES = 64
+DEFAULT_OUTBOX_FILE = Path(__file__).resolve().parent / "telegram_outbox.json"
+OUTBOX_MAX_ITEMS = 200
 
 
 def make_callback_data(
@@ -77,10 +79,106 @@ def split_text_chunks(text: str, max_chunk_size: int = 3800) -> List[str]:
     return chunks
 
 class TelegramClient:
-    def __init__(self, token: str):
+    def __init__(self, token: str, outbox_path: Optional[Path] = None):
         self.token = token
         self.base_url = f"https://api.telegram.org/bot{token}"
         self.client = httpx.AsyncClient(timeout=httpx.Timeout(60.0, connect=15.0))
+        self.outbox_path: Path = outbox_path or DEFAULT_OUTBOX_FILE
+        self._outbox: List[Dict[str, Any]] = self._load_outbox()
+        self._flushing_outbox: bool = False
+
+    def _load_outbox(self) -> List[Dict[str, Any]]:
+        if not self.outbox_path.exists():
+            return []
+        try:
+            data = json.loads(self.outbox_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, list) else []
+        except Exception as e:
+            logger.warning(f"Could not read telegram outbox {self.outbox_path}: {e}")
+            return []
+
+    def _save_outbox(self) -> None:
+        try:
+            self.outbox_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.outbox_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._outbox, ensure_ascii=False, indent=2), encoding="utf-8")
+            tmp.replace(self.outbox_path)
+        except Exception as e:
+            logger.warning(f"Could not persist telegram outbox: {e}")
+
+    def _enqueue_outbox(self, item: Dict[str, Any]) -> None:
+        if len(self._outbox) >= OUTBOX_MAX_ITEMS:
+            self._outbox.pop(0)
+        self._outbox.append(item)
+        self._save_outbox()
+        logger.info(f"Queued offline Telegram {item.get('kind')} for chat {item.get('chat_id')} (pending={len(self._outbox)})")
+
+    async def flush_outbox(self) -> int:
+        """Delivers queued offline messages/media once connectivity returns. Returns count sent."""
+        if self._flushing_outbox or not self._outbox:
+            return 0
+        self._flushing_outbox = True
+        sent_count = 0
+        try:
+            while self._outbox:
+                item = self._outbox[0]
+                kind = item.get("kind")
+                ok = False
+                if kind == "message":
+                    res = await self._send_single_message(
+                        chat_id=item["chat_id"],
+                        text=item["text"],
+                        reply_markup=item.get("reply_markup"),
+                        parse_mode=item.get("parse_mode", "HTML"),
+                        _from_outbox=True,
+                    )
+                    ok = res is not None
+                elif kind in ("photo", "video", "audio"):
+                    fpath = Path(item.get("path", ""))
+                    if not fpath.exists():
+                        logger.warning(f"Dropping outbox {kind} (file missing): {fpath}")
+                        self._outbox.pop(0)
+                        self._save_outbox()
+                        continue
+                    if kind == "photo":
+                        res = await self.send_photo(
+                            item["chat_id"], fpath, caption=item.get("caption"),
+                            reply_markup=item.get("reply_markup"), parse_mode=item.get("parse_mode", "HTML"),
+                            _from_outbox=True,
+                        )
+                    elif kind == "video":
+                        res = await self.send_video(
+                            item["chat_id"], fpath, caption=item.get("caption"),
+                            reply_markup=item.get("reply_markup"),
+                            supports_streaming=bool(item.get("supports_streaming", True)),
+                            parse_mode=item.get("parse_mode", "HTML"),
+                            _from_outbox=True,
+                        )
+                    else:
+                        res = await self.send_audio(
+                            item["chat_id"], fpath, caption=item.get("caption"),
+                            title=item.get("title"), performer=item.get("performer"),
+                            reply_markup=item.get("reply_markup"), parse_mode=item.get("parse_mode", "HTML"),
+                            _from_outbox=True,
+                        )
+                    ok = res is not None
+                else:
+                    self._outbox.pop(0)
+                    self._save_outbox()
+                    continue
+
+                if ok:
+                    self._outbox.pop(0)
+                    self._save_outbox()
+                    sent_count += 1
+                else:
+                    # Stop flushing on failure so order is preserved until next recovery
+                    break
+        finally:
+            self._flushing_outbox = False
+        if sent_count:
+            logger.info(f"Flushed {sent_count} queued item(s) from Telegram outbox (remaining={len(self._outbox)}).")
+        return sent_count
 
     async def close(self):
         await self.client.aclose()
@@ -106,6 +204,8 @@ class TelegramClient:
         try:
             resp = await self.client.get(f"{self.base_url}/getUpdates", params=params, timeout=timeout + 10)
             if resp.status_code == 200:
+                if self._outbox:
+                    await self.flush_outbox()
                 data = resp.json()
                 if data.get("ok"):
                     return data.get("result", [])
@@ -124,7 +224,8 @@ class TelegramClient:
         chat_id: Union[int, str],
         text: str,
         reply_markup: Optional[Dict[str, Any]] = None,
-        parse_mode: Optional[str] = "HTML"
+        parse_mode: Optional[str] = "HTML",
+        _from_outbox: bool = False,
     ) -> Optional[Dict[str, Any]]:
         payload: Dict[str, Any] = {
             "chat_id": chat_id,
@@ -155,10 +256,18 @@ class TelegramClient:
                 else:
                     logger.error(f"Failed sendMessage: {resp.status_code} - {resp.text}")
                 return None
-            except (httpx.TimeoutException, httpx.TransportError) as e:
+            except (httpx.TimeoutException, httpx.TransportError, OSError) as e:
                 logger.warning(f"Transient error in send_message (attempt {attempt + 1}/4, {type(e).__name__}): {e!r}")
                 if attempt < 3:
                     await asyncio.sleep(1.5 * (2 ** attempt))
+                elif not _from_outbox:
+                    self._enqueue_outbox({
+                        "kind": "message",
+                        "chat_id": chat_id,
+                        "text": text,
+                        "reply_markup": reply_markup,
+                        "parse_mode": parse_mode,
+                    })
             except Exception as e:
                 logger.error(f"Exception in send_message ({type(e).__name__}): {e!r}")
                 return None
@@ -238,7 +347,8 @@ class TelegramClient:
         photo_path: Path,
         caption: Optional[str] = None,
         reply_markup: Optional[Dict[str, Any]] = None,
-        parse_mode: str = "HTML"
+        parse_mode: str = "HTML",
+        _from_outbox: bool = False,
     ) -> Optional[Dict[str, Any]]:
         data = {"chat_id": str(chat_id), "parse_mode": parse_mode}
         if caption:
@@ -287,10 +397,19 @@ class TelegramClient:
                             return resp_retry.json().get("result")
                     logger.error(f"sendPhoto failed: {resp.status_code} - {resp.text}")
                     return None
-            except (httpx.TimeoutException, httpx.TransportError) as e:
+            except (httpx.TimeoutException, httpx.TransportError, OSError) as e:
                 logger.warning(f"Transient error in send_photo (attempt {attempt + 1}/3, {type(e).__name__}): {e!r}")
                 if attempt < 2:
                     await asyncio.sleep(1.5 * (attempt + 1))
+                elif not _from_outbox:
+                    self._enqueue_outbox({
+                        "kind": "photo",
+                        "chat_id": chat_id,
+                        "path": str(photo_path),
+                        "caption": caption,
+                        "reply_markup": reply_markup,
+                        "parse_mode": parse_mode,
+                    })
             except Exception as e:
                 logger.error(f"Exception in send_photo ({type(e).__name__}): {e!r}")
                 return None
@@ -303,7 +422,8 @@ class TelegramClient:
         caption: Optional[str] = None,
         reply_markup: Optional[Dict[str, Any]] = None,
         supports_streaming: bool = True,
-        parse_mode: str = "HTML"
+        parse_mode: str = "HTML",
+        _from_outbox: bool = False,
     ) -> Optional[Dict[str, Any]]:
         data = {
             "chat_id": str(chat_id),
@@ -315,17 +435,37 @@ class TelegramClient:
         if reply_markup:
             data["reply_markup"] = json.dumps(reply_markup)
 
-        try:
-            upload_timeout = httpx.Timeout(300.0, connect=30.0, write=300.0, read=300.0)
-            async with httpx.AsyncClient(timeout=upload_timeout) as upload_client:
-                with open(video_path, "rb") as f:
-                    files = {"video": (video_path.name, f, "video/mp4")}
-                    resp = await upload_client.post(f"{self.base_url}/sendVideo", data=data, files=files)
-                    if resp.status_code == 200:
-                        return resp.json().get("result")
-                    logger.error(f"sendVideo failed: {resp.status_code} - {resp.text}")
-        except Exception as e:
-            logger.error(f"Exception in send_video ({type(e).__name__}): {e!r}")
+        upload_timeout = httpx.Timeout(300.0, connect=30.0, write=300.0, read=300.0)
+        for attempt in range(3):
+            try:
+                async with httpx.AsyncClient(timeout=upload_timeout) as upload_client:
+                    with open(video_path, "rb") as f:
+                        files = {"video": (video_path.name, f, "video/mp4")}
+                        resp = await upload_client.post(f"{self.base_url}/sendVideo", data=data, files=files)
+                        if resp.status_code == 200:
+                            return resp.json().get("result")
+                        if resp.status_code >= 500 and attempt < 2:
+                            await asyncio.sleep(2.0 * (attempt + 1))
+                            continue
+                        logger.error(f"sendVideo failed: {resp.status_code} - {resp.text}")
+                        return None
+            except (httpx.TimeoutException, httpx.TransportError, OSError) as e:
+                logger.warning(f"Transient error in send_video (attempt {attempt + 1}/3, {type(e).__name__}): {e!r}")
+                if attempt < 2:
+                    await asyncio.sleep(2.0 * (attempt + 1))
+                elif not _from_outbox:
+                    self._enqueue_outbox({
+                        "kind": "video",
+                        "chat_id": chat_id,
+                        "path": str(video_path),
+                        "caption": caption,
+                        "reply_markup": reply_markup,
+                        "supports_streaming": supports_streaming,
+                        "parse_mode": parse_mode,
+                    })
+            except Exception as e:
+                logger.error(f"Exception in send_video ({type(e).__name__}): {e!r}")
+                return None
         return None
 
     async def send_audio(
@@ -336,7 +476,8 @@ class TelegramClient:
         title: Optional[str] = None,
         performer: Optional[str] = None,
         reply_markup: Optional[Dict[str, Any]] = None,
-        parse_mode: str = "HTML"
+        parse_mode: str = "HTML",
+        _from_outbox: bool = False,
     ) -> Optional[Dict[str, Any]]:
         data: Dict[str, Any] = {"chat_id": str(chat_id), "parse_mode": parse_mode}
         if caption:
@@ -348,28 +489,49 @@ class TelegramClient:
         if reply_markup:
             data["reply_markup"] = json.dumps(reply_markup)
 
-        try:
-            with open(audio_path, "rb") as f:
-                files = {"audio": (audio_path.name, f, "audio/mpeg")}
-                resp = await self.client.post(f"{self.base_url}/sendAudio", data=data, files=files, timeout=120.0)
-                if resp.status_code == 200:
-                    return resp.json().get("result")
-                if resp.status_code == 400 and "BUTTON_DATA_INVALID" in resp.text and "reply_markup" in data:
-                    logger.warning("sendAudio hit BUTTON_DATA_INVALID; retrying without reply_markup.")
-                    data.pop("reply_markup", None)
-                    f.seek(0)
-                    resp_retry = await self.client.post(f"{self.base_url}/sendAudio", data=data, files=files, timeout=120.0)
-                    if resp_retry.status_code == 200:
-                        return resp_retry.json().get("result")
-                elif resp.status_code == 400 and parse_mode:
-                    data.pop("parse_mode", None)
-                    f.seek(0)
-                    resp_retry = await self.client.post(f"{self.base_url}/sendAudio", data=data, files=files, timeout=120.0)
-                    if resp_retry.status_code == 200:
-                        return resp_retry.json().get("result")
-                logger.error(f"sendAudio failed: {resp.status_code} - {resp.text}")
-        except Exception as e:
-            logger.error(f"Exception in send_audio: {e}")
+        for attempt in range(3):
+            try:
+                with open(audio_path, "rb") as f:
+                    files = {"audio": (audio_path.name, f, "audio/mpeg")}
+                    resp = await self.client.post(f"{self.base_url}/sendAudio", data=data, files=files, timeout=120.0)
+                    if resp.status_code == 200:
+                        return resp.json().get("result")
+                    if resp.status_code >= 500 and attempt < 2:
+                        await asyncio.sleep(1.5 * (attempt + 1))
+                        continue
+                    if resp.status_code == 400 and "BUTTON_DATA_INVALID" in resp.text and "reply_markup" in data:
+                        logger.warning("sendAudio hit BUTTON_DATA_INVALID; retrying without reply_markup.")
+                        data.pop("reply_markup", None)
+                        f.seek(0)
+                        resp_retry = await self.client.post(f"{self.base_url}/sendAudio", data=data, files=files, timeout=120.0)
+                        if resp_retry.status_code == 200:
+                            return resp_retry.json().get("result")
+                    elif resp.status_code == 400 and parse_mode:
+                        data.pop("parse_mode", None)
+                        f.seek(0)
+                        resp_retry = await self.client.post(f"{self.base_url}/sendAudio", data=data, files=files, timeout=120.0)
+                        if resp_retry.status_code == 200:
+                            return resp_retry.json().get("result")
+                    logger.error(f"sendAudio failed: {resp.status_code} - {resp.text}")
+                    return None
+            except (httpx.TimeoutException, httpx.TransportError, OSError) as e:
+                logger.warning(f"Transient error in send_audio (attempt {attempt + 1}/3, {type(e).__name__}): {e!r}")
+                if attempt < 2:
+                    await asyncio.sleep(1.5 * (attempt + 1))
+                elif not _from_outbox:
+                    self._enqueue_outbox({
+                        "kind": "audio",
+                        "chat_id": chat_id,
+                        "path": str(audio_path),
+                        "caption": caption,
+                        "title": title,
+                        "performer": performer,
+                        "reply_markup": reply_markup,
+                        "parse_mode": parse_mode,
+                    })
+            except Exception as e:
+                logger.error(f"Exception in send_audio ({type(e).__name__}): {e!r}")
+                return None
         return None
 
     async def download_file_bytes(self, file_id: str) -> Optional[bytes]:

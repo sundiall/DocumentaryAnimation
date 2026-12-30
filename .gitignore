@@ -56,6 +56,7 @@ logs/
 *.pid*
 bot_daemon*.log*
 shared/editorial_bot/bot_session.json
+shared/editorial_bot/telegram_outbox.json
 projects/261130_tec_tv_black_friday/
 projects/261130_retomada-da-pauta-vacina-terap-utica-co/
 projects/261202_tech-ira-ameaca-data-centers/
