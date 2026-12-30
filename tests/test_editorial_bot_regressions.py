@@ -1420,6 +1420,137 @@ class TestEditorialBotRegressions(unittest.TestCase):
                 self.assertTrue(any("clip_approve:" in c for c in callbacks))
                 self.assertTrue(any("clip_reroll:" in c for c in callbacks))
 
+    def test_40_visual_qa_checks_anatomical_consistency(self):
+        from types import SimpleNamespace
+        from shared.editorial_bot.visual_qa_agent import VisualQAAgent, SnapshotFrame
+
+        captured_prompts = []
+
+        class _FakeModels:
+            def generate_content(self, model, contents, config=None):
+                captured_prompts.append(contents[-1])
+                return SimpleNamespace(
+                    text=json.dumps({
+                        "score": 40,
+                        "deal_breakers": ["Faltan dedos en la mano"],
+                        "minor_issues": [],
+                        "verdict": "REJECT",
+                        "confidence": 0.95,
+                        "observed_summary": "Mano con 4 dedos",
+                        "matched_elements": [],
+                        "missing_or_wrong": ["4 dedos en vez de 5"],
+                        "actionable_fix": "Corregir mano a 5 dedos",
+                        "root_cause": "KEYFRAME_BLOCKER",
+                        "interval_deltas": [],
+                        "interpreted_action": "Mano moviéndose",
+                        "issues": ["Faltan dedos"],
+                    })
+                )
+
+        fake_client = SimpleNamespace(models=_FakeModels())
+        agent = VisualQAAgent(gemini_client=fake_client)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            img = Path(tmp) / "kf.png"
+            img.write_bytes(b"\x89PNG\r\n\x1a\n")
+            snap2 = Path(tmp) / "snap2.png"
+            snap2.write_bytes(b"\x89PNG\r\n\x1a\n")
+            # Ensure max delta >= 0.25 by mocking compute_frame_delta_pct or passing 0.5 delta
+            snaps = [
+                SnapshotFrame(timestamp_sec=0.0, label="t=0.0s", path=img, delta_from_prev_pct=None),
+                SnapshotFrame(timestamp_sec=1.0, label="t=1.0s", path=snap2, delta_from_prev_pct=1.2),
+            ]
+            beat = {"id": "beat-02", "title": "T", "narration": "N", "scene_description": "S"}
+            res_kf = asyncio.run(agent.review_keyframe(img, beat, reference_style_image=snap2, style_block="Bauhaus paper-cut"))
+            res_vid = asyncio.run(agent.review_video(snaps, beat))
+
+        self.assertEqual(res_kf["verdict"], "REJECT")
+        self.assertEqual(res_vid["verdict"], "REJECT")
+        self.assertIn("anatomical_consistency", captured_prompts[0])
+        self.assertIn("cross_beat_style_consistency", captured_prompts[0])
+        self.assertIn("5 dedos", captured_prompts[0])
+        self.assertIn("proporciones internas", captured_prompts[0])
+        self.assertIn("escala relativa realista", captured_prompts[0])
+        self.assertIn("Animales", captured_prompts[0])
+        self.assertIn("Plantas", captured_prompts[0])
+        self.assertIn("inconsistencias anatómicas", captured_prompts[1])
+        self.assertIn("cambian de escala respecto a la mano", captured_prompts[1])
+
+    def test_41_remotion_qa_agent_and_dialogue_synced_pills(self):
+        from types import SimpleNamespace
+        from shared.editorial_bot.project_compiler import build_timed_pills
+        from shared.editorial_bot.remotion_qa_agent import RemotionQAAgent, apply_remotion_adjustments
+
+        subtitles = [
+            {"text": "Primeiro, a bateria dura semanas.", "start": 0, "end": 120},
+            {"text": "Seus dados ficam dentro do aparelho.", "start": 120, "end": 260},
+            {"text": "Sensores funcionam sem Wi-Fi.", "start": 260, "end": 400},
+        ]
+        pills = ["🔌 Bateria por semanas", "🔒 Dados dentro do aparelho", "🌾 Sensores sem Wi-Fi"]
+        timed = build_timed_pills({}, pills, subtitles, audio_frames=400, beat_duration=435)
+        self.assertEqual(len(timed), 3)
+        self.assertEqual(timed[0]["cue_frame"], 8)  # clamped >= 8 for start=0
+        self.assertEqual(timed[1]["cue_frame"], 120)
+        self.assertEqual(timed[2]["cue_frame"], 260)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "p-rem"
+            proj.mkdir(parents=True)
+            beats_path = proj / "beats.json"
+            beats_path.write_text(json.dumps({
+                "beats": [{
+                    "id": "beat-01",
+                    "pills": pills,
+                    "flux_prompt": "keep-flux",
+                    "minimax_prompt": "keep-minimax",
+                    "qa_image_approved": True,
+                    "qa_video_approved": True,
+                }]
+            }), encoding="utf-8")
+
+            changed = apply_remotion_adjustments(proj, [{
+                "beat_id": "beat-01",
+                "pill_cues": [12, 130, 270],
+                "header_top": 145,
+                "framing_y_offset": -30,
+                "object_position": "center 40%",
+                "camera_type": "zoom-in",
+                "flux_prompt": "MUST_BE_IGNORED",
+            }])
+            self.assertTrue(changed)
+            saved = json.loads(beats_path.read_text(encoding="utf-8"))["beats"][0]
+            self.assertEqual(saved["pill_cues"], [12, 130, 270])
+            self.assertEqual(saved["header_top"], 145)
+            self.assertEqual(saved["framing_y_offset"], -30)
+            self.assertEqual(saved["flux_prompt"], "keep-flux")
+            self.assertEqual(saved["minimax_prompt"], "keep-minimax")
+
+            # Test RemotionQAAgent.review_composition with mocked frames & Gemini
+            vid = proj / "final.mp4"
+            vid.write_bytes(b"mp4")
+            snap = proj / "rem_beat-01_mid.png"
+            snap.write_bytes(b"\x89PNG\r\n\x1a\n")
+
+            captured_rem_prompts = []
+
+            class _FakeModels:
+                def generate_content(self, model, contents, config=None):
+                    captured_rem_prompts.append(contents[-1])
+                    return SimpleNamespace(text=json.dumps({
+                        "verdict": "REJECT",
+                        "issues": [{"beat_id": "beat-01", "category": "pill_dialogue_sync", "description": "Pills juntas"}],
+                        "adjustments": [{"beat_id": "beat-01", "pill_cues": [12, 130, 270]}],
+                    }))
+
+            agent = RemotionQAAgent(gemini_client=SimpleNamespace(models=_FakeModels()))
+            with patch("shared.editorial_bot.remotion_qa_agent.extract_remotion_beat_frames", return_value=[
+                {"beat_id": "beat-01", "phase": "mid", "local_frame": 100, "timestamp_sec": 3.3, "path": snap}
+            ]):
+                res = asyncio.run(agent.review_composition(vid, {"fps": 30, "style_block": "Bauhaus", "beats": [{"id": "beat-01", "duration": 435, "pills": timed, "subtitles": subtitles}]}))
+            self.assertEqual(res["verdict"], "REJECT")
+            self.assertEqual(res["issues"][0]["category"], "pill_dialogue_sync")
+            self.assertIn("style_consistency", captured_rem_prompts[0])
+
 
 if __name__ == "__main__":
     unittest.main()

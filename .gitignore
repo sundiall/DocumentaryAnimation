@@ -52,6 +52,8 @@ sundiall_digital.jpg
 # Generated Media, Projects & Runtime Logs
 projects/
 *.log*
+logs/
+*.pid*
 bot_daemon*.log*
 shared/editorial_bot/bot_session.json
 projects/261130_tec_tv_black_friday/
@@ -78,3 +80,5 @@ projects/261221_noticias-falsas-de-navidad-e/
 projects/261222_ciencia-natal-fisica-papai-noel/
 projects/261222_tempestades-inverno-natal-eua-fisica-hemisferios/
 projects/261225_robos-humanoides-sem-pernas/
+projects/261228_computacao-neuromorfica-consumidores-2027/
+projects/261228_tecnologia-luz-invisivel-far-uvc-ar-seguro/

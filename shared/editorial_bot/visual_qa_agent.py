@@ -154,9 +154,20 @@ class VisualQAAgent:
         image_path: Path,
         beat: Dict[str, Any],
         prompt_used: str = "",
+        reference_style_image: Optional[Path] = None,
+        style_block: str = "",
     ) -> Dict[str, Any]:
-        """Evaluates a generated keyframe against the beat's narration and scene_description."""
+        """Evaluates a generated keyframe against the beat's narration, scene_description, and project style consistency."""
         img_bytes = image_path.read_bytes()
+        has_ref = bool(reference_style_image and reference_style_image.exists() and reference_style_image.resolve() != image_path.resolve())
+        style_note = f"\n- Estilo oficial del proyecto: \"{style_block}\"" if style_block else ""
+        ref_rule = (
+            "\n6. cross_beat_style_consistency: Compara este fotograma contra el [Fotograma Ancla de Estilo del Proyecto] adjunto. "
+            "Ambos DEBEN pertenecer exactamente al mismo estilo visual, técnica gráfica (ej. papel recortado plano Bauhaus vs collage fotográfico vs 3D), "
+            "tratamiento de bordes/sombras y paleta cromática coherente. Si mezcla otro estilo visual distinto al del ancla, RECHAZA como `deal_breaker`."
+            if has_ref
+            else ""
+        )
         instruction = f"""Eres el Agente Crítico de Calidad Visual (Vision QA) de un estudio documental.
 Tu tarea es evaluar si este primer fotograma (keyframe) cumple con el beat del guion ANTES de gastar GPU generando el video.
 Sé estricto pero justo. Evalúa contra el BEAT ORIGINAL, no solo si obedeció el prompt.
@@ -167,18 +178,24 @@ BEAT:
 - Narración hablada: "{beat.get('narration', '')}"
 - Descripción esperada de escena: "{beat.get('scene_description', '')}"
 - Explicación didáctica: "{beat.get('visual_explanation_pt', '')}"
-- Prompt usado: "{prompt_used}"
+- Prompt usado: "{prompt_used}"{style_note}
 
 CRITERIOS DE EVALUACIÓN (ENFÓCATE EN LO ESENCIAL, NO EN MICRO-PROPS):
 1. core_action_clear: ¿Se entiende de inmediato la ACCIÓN PRINCIPAL didáctica de la narración (`narration`) con su sujeto y objeto central? IMPORTANTE: NO rechaces si faltan objetos secundarios/de fondo (ej. campana extractora, bandeja extra, tira secundaria) o si hay elementos de relleno inofensivos, siempre que la acción central sea clara.
-2. style_compliance: ¿Mantiene estilo editorial/collage Bauhaus/Constructivista o ilustración de papel recortado? IMPORTANTE: Sombras de recorte de papel (drop shadows) y ligeros efectos de relieve/profundidad entre capas de papel son DESEABLES y NO son deal-breakers; NO rechaces por sombras ni por leve relieve de papel. Rechaza SOLO si es render 3D plástico/CGI brillante obvio, fotorrealismo fotográfico o deformidad anatómica grave.
-3. no_garbled_text: ¿Está libre de texto basura prominente o marcas de agua?
-4. animation_readiness: ¿El sujeto y el objeto central tienen una pose clara para animarse?
+2. style_compliance: ¿Mantiene estilo editorial/collage Bauhaus/Constructivista o ilustración de papel recortado? IMPORTANTE: Sombras de recorte de papel (drop shadows) y ligeros efectos de relieve/profundidad entre capas de papel son DESEABLES y NO son deal-breakers; NO rechaces por sombras ni por leve relieve de papel. Rechaza SOLO si es render 3D plástico/CGI brillante obvio o fotorrealismo fotográfico.
+3. anatomical_consistency: Cuando la escena dibuje figuras que requieran anatomía reconocible (humanos, animales, plantas, etc.), verifica estrictamente su coherencia anatómica, proporciones y relación física con los objetos:
+   - Humanos (conteo y proporciones): cuenta explícitamente los dedos de cada mano/pie visible (exactamente 5 dedos por mano/pie completo; rechaza si faltan dedos como 4 o sobran como 6+, o si están fusionados). Verifica además las **proporciones internas**: el pulgar debe tener longitud, grosor e inserción naturales (rechaza pulgares gigantes o más largos que los demás dedos), dedos proporcionales entre sí y palma proporcionada sin hipertrofia ni muñecas/brazos deformes.
+   - Relación física y escala mano-objeto: si una mano sostiene objetos, el **agarre debe ser físicamente creíble** (dedos apoyando o envolviendo el objeto; rechaza objetos que parezcan flotando o pegados delante de la palma sin sujeción real). Verifica la **escala relativa realista** entre la mano y los objetos (ej. un microchip no puede medir lo mismo que un reloj inteligente o que toda la palma, salvo macro extremo sin mano completa).
+   - Animales: número correcto de patas, alas, ojos, orejas y cola según la especie, con proporciones corporales coherentes y sin extremidades faltantes, extra o fusionadas.
+   - Plantas y organismos: conexión estructural coherente (tallos, hojas, raíces, ramas o pétalos unidos de forma natural, sin fragmentos desconectados ni deformaciones).
+   Incluso en ilustración plana Bauhaus o papel recortado, cualquier inconsistencia anatómica, desproporción grave de mano/dedos, agarre físicamente imposible o escala absurda mano-objeto es un fallo crítico (`deal_breaker`).
+4. no_garbled_text: ¿Está libre de texto basura prominente o marcas de agua?
+5. animation_readiness: ¿El sujeto y el objeto central tienen una pose clara para animarse?{ref_rule}
 
 Responde ÚNICAMENTE en JSON válido con este esquema exacto (Rúbrica Ponderada):
 {{
   "score": 0,
-  "deal_breakers": ["SOLO fallos críticos: deformidad anatómica grave, texto basura grande, acción incomprensible o render 3D plástico/fotorrealismo; lista vacía [] si no hay"],
+  "deal_breakers": ["SOLO fallos críticos: inconsistencia o deformidad anatómica (ej. dedos faltantes o sobrantes en manos, patas extra en animales, partes desconectadas en plantas), ruptura de estilo respecto al proyecto/ancla (estilos mezclados), texto basura grande, acción incomprensible o render 3D plástico/fotorrealismo; lista vacía [] si no hay"],
   "minor_issues": ["detalles menores no bloqueantes (ej. prop secundario faltante, ligera sombra de papel)"],
   "verdict": "APPROVE" | "REJECT",
   "confidence": 0.0,
@@ -190,12 +207,16 @@ Responde ÚNICAMENTE en JSON válido con este esquema exacto (Rúbrica Ponderada
 REGLA DE VEREDICTO: Si deal_breakers está vacío y score >= 75, verdict DEBE ser "APPROVE"."""
 
         def _call():
+            contents: List[Any] = []
+            if has_ref and reference_style_image is not None:
+                contents.append("Fotograma Ancla de Estilo del Proyecto (el nuevo fotograma DEBE mantener exactamente esta misma estética y técnica visual):")
+                contents.append(types.Part.from_bytes(data=reference_style_image.read_bytes(), mime_type="image/png"))
+            contents.append("Fotograma candidato a evaluar:")
+            contents.append(types.Part.from_bytes(data=img_bytes, mime_type="image/png"))
+            contents.append(instruction)
             return self.client.models.generate_content(
                 model=GEMINI_MODEL,
-                contents=[
-                    types.Part.from_bytes(data=img_bytes, mime_type="image/png"),
-                    instruction,
-                ],
+                contents=contents,
                 config=types.GenerateContentConfig(
                     temperature=0.1,
                     response_mime_type="application/json",
@@ -216,10 +237,21 @@ REGLA DE VEREDICTO: Si deal_breakers está vacío y score >= 75, verdict DEBE se
         candidates: List[Path],
         beat: Dict[str, Any],
         prompt_used: str = "",
+        reference_style_image: Optional[Path] = None,
+        style_block: str = "",
     ) -> Tuple[Path, Dict[str, Any]]:
         """Evaluates N candidates in parallel and returns (best_path, best_review_dict)."""
         reviews = await asyncio.gather(
-            *(self.review_keyframe(c, beat, prompt_used=prompt_used) for c in candidates)
+            *(
+                self.review_keyframe(
+                    c,
+                    beat,
+                    prompt_used=prompt_used,
+                    reference_style_image=reference_style_image,
+                    style_block=style_block,
+                )
+                for c in candidates
+            )
         )
         best_idx = 0
         best_key = (-1, -1)
@@ -293,7 +325,7 @@ TU TAREA (ANÁLISIS DIFERENCIAL + FIDELIDAD VISUAL OBLIGATORIA):
    - Altera la paleta de colores, el color del fondo, la ropa/rostro del personaje o los materiales respecto al fotograma de referencia;
    - Inventa objetos, nubes, marcos o texto inexistentes en el fotograma original.
 2. ANÁLISIS DIFERENCIAL POR INTERVALO: Compara cada fotograma consecutivo (t0->t1, t1->t2, etc.) e identifica QUÉ cambió exactamente (posición de manos, objetos, cámara, deformaciones).
-3. ACCIÓN Y DEFECTOS TEMPORALES: Deduce qué acción está ocurriendo realmente y verifica si coincide con el beat, sin morphing/derretimiento de objetos, manos duplicadas o escena congelada.
+3. ACCIÓN Y DEFECTOS TEMPORALES/ANATÓMICOS: Deduce qué acción está ocurriendo realmente y verifica si coincide con el beat, sin morphing/derretimiento de objetos, inconsistencias anatómicas (manos a las que les faltan o sobran dedos, pulgares o extremidades desproporcionadas, dedos fusionados, objetos sostenidos que flotan o cambian de escala respecto a la mano, extremidades duplicadas o deformadas en humanos/animales/plantas durante el movimiento) o escena congelada.
 4. Si rechazas (REJECT), clasifica `root_cause`:
    - "MOTION_ISSUE": el keyframe inicial sirve, pero hubo deriva de estilo visual, movimiento nulo/errático o deformación.
    - "KEYFRAME_BLOCKER": la composición del primer fotograma impide físicamente realizar la acción pedida.
@@ -386,6 +418,7 @@ HISTORIAL PREVIO (no repitas el mismo error):
 
 REGLAS:
 - Aplica la corrección solicitada de forma directa y concreta.
+- Si el crítico reporta un fallo anatómico (ej. dedos faltantes/sobrantes, extremidades o proporciones erróneas en humanos, animales o plantas), especifica explícitamente la anatomía correcta (ej. `anatomically accurate five-fingered hand`) o simplifica la pose/encuadre (ej. perfil limpio o silueta de mano cerrada) para evitar deformaciones del modelo.
 - Si es VIDEO y recibes la imagen de <Picture 1>, OBSERVA la pose real del fotograma y ADAPTA el movimiento a lo que YA está en posición (ej. si un dedo o brazo ya está sobre el objeto, anima ESE elemento; no pidas que un elemento lejano viaje por la pantalla). Si un preset de acción falló 2 veces, pivota a `subtle_light_pulse` o `zoom_in_slow`.
 - REDUCE PROPS AL MÍNIMO: elimina objetos secundarios de la escena original y quédate solo con 1 sujeto + 1 acción + máximo 2 objetos centrales.
 - Cero texto, letras, números o marcas de agua en la escena.
@@ -412,6 +445,68 @@ REGLAS:
         resp = await asyncio.to_thread(_call)
         data = json.loads(resp.text)
         return (data.get("refined_prompt") or previous_prompt).strip()
+
+    async def propose_new_scene(
+        self,
+        beat: Dict[str, Any],
+        style_block: str,
+        failure_stage: str,
+        img_history: Optional[List[str]] = None,
+        vid_history: Optional[List[str]] = None,
+        last_feedback: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, str]:
+        """
+        After the reflection pause still fails, diagnoses the root difficulties and proposes
+        a brand-new, simpler visual scene (keyframe + animation) preserving the project's style_block.
+        """
+        fb = last_feedback or {}
+        issues = fb.get("deal_breakers") or fb.get("issues") or fb.get("missing_or_wrong") or []
+        presets_txt = "\n".join(f"  - {k}: {v}" for k, v in SAFE_MOTION_PRESETS.items())
+        prev_prompts = "\n".join(
+            [f"- [IMG {i+1}] {p[:180]}" for i, p in enumerate((img_history or [])[-3:])]
+            + [f"- [VID {i+1}] {p[:180]}" for i, p in enumerate((vid_history or [])[-3:])]
+        )
+
+        instruction = f"""Eres el Director Creativo de Sundiall.
+La escena actual de este beat SIGUIÓ FALLANDO incluso después de la pausa reflexiva (fase: {failure_stage}).
+
+BEAT:
+- Narración: "{beat.get('narration', '')}"
+- Escena que falló: "{beat.get('scene_description', '')}"
+- Problemas acumulados: {json.dumps(issues, ensure_ascii=False)}
+- Último ajuste fallido: "{fb.get('actionable_fix', '')}"
+- Intentos recientes:\n{prev_prompts or 'Ninguno'}
+
+ESTILO SELECCIONADO DEL PROYECTO (OBLIGATORIO MANTENERLO):
+{style_block or FLUX_STYLE_CONTRACT}
+
+TU MISIÓN:
+1. Reflexiona brevemente sobre cuáles fueron las dificultades técnicas/visuales que hicieron fallar la escena anterior (ej. anatomía compleja, demasiados objetos, movimiento imposible para MiniMax-H3).
+2. Propón una **NUEVA ESCENA** completamente distinta (otra metáfora visual o encuadre más limpio), fiel a la narración del beat, con MÁXIMO 1 sujeto/objeto protagonista sobre fondo limpio, cero texto/números, y manteniendo 100% el estilo seleccionado.
+3. Redacta el nuevo `flux_prompt` en inglés (incorporando el estilo seleccionado y `{FLUX_STYLE_CONTRACT}`).
+4. Redacta el nuevo `minimax_prompt` en inglés usando el formato estándar (`For the target video, at 0.00 seconds into the target video, <Picture 1> (from [Shot 1]) is fully referenced.\\n\\nintegrated_multimodal_description: [Shot 1] A flat 2D paper-cut illustration faithfully reproducing the exact style and flat color palette of <Picture 1>, maintaining a strict 2D plane with zero 3D depth, no volumetric lighting, and no 3D morphing. ...\\noverall_soundscape: N/A\\nnon_diegetic_music: N/A`) y eligiendo UNO de estos movimientos seguros:\n{presets_txt}
+
+Devuelve ÚNICAMENTE JSON válido con estas 4 claves:
+{{"difficulties": "...", "scene_description": "...", "flux_prompt": "...", "minimax_prompt": "..."}}"""
+
+        def _call():
+            return self.client.models.generate_content(
+                model=GEMINI_MODEL,
+                contents=instruction,
+                config=types.GenerateContentConfig(
+                    temperature=0.45,
+                    response_mime_type="application/json",
+                ),
+            )
+
+        resp = await asyncio.to_thread(_call)
+        data = json.loads(resp.text)
+        return {
+            "difficulties": (data.get("difficulties") or "").strip(),
+            "scene_description": (data.get("scene_description") or beat.get("scene_description", "")).strip(),
+            "flux_prompt": (data.get("flux_prompt") or beat.get("flux_prompt", "")).strip(),
+            "minimax_prompt": (data.get("minimax_prompt") or beat.get("minimax_prompt", "")).strip(),
+        }
 
 
 
@@ -442,6 +537,8 @@ async def run_agentic_beat_qa(
     reflection_video_retries: int = 2,
     auto_regenerate: bool = True,
     skip_approved: bool = True,
+    style_block: str = "",
+    allow_scene_redesign: bool = True,
 ) -> Dict[str, Any]:
     """
     Executes the full dual-phase agentic QA loop for a single beat:
@@ -459,6 +556,60 @@ async def run_agentic_beat_qa(
     async def _emit(msg: str):
         if notify:
             await notify(msg)
+
+    if not style_block and (project_dir / "beats.json").exists():
+        try:
+            style_block = json.loads((project_dir / "beats.json").read_text(encoding="utf-8")).get("style_block", "")
+        except Exception:
+            style_block = ""
+
+    async def _apply_new_scene_redesign(failure_stage: str, last_fb: Dict[str, Any]) -> None:
+        proposal = await agent.propose_new_scene(
+            beat=beat,
+            style_block=style_block,
+            failure_stage=failure_stage,
+            img_history=img_history,
+            vid_history=vid_history,
+            last_feedback=last_fb,
+        )
+        beat["scene_description"] = proposal["scene_description"]
+        beat["flux_prompt"] = proposal["flux_prompt"]
+        beat["minimax_prompt"] = proposal["minimax_prompt"]
+        beat["qa_image_approved"] = False
+        beat["qa_video_approved"] = False
+        _update_beat_field(project_dir, bid, "scene_description", proposal["scene_description"])
+        _update_beat_field(project_dir, bid, "flux_prompt", proposal["flux_prompt"])
+        _update_beat_field(project_dir, bid, "minimax_prompt", proposal["minimax_prompt"])
+        _update_beat_field(project_dir, bid, "qa_image_approved", False)
+        _update_beat_field(project_dir, bid, "qa_video_approved", False)
+        if clip_path.exists():
+            clip_path.unlink(missing_ok=True)
+        agent.taste.record_feedback(
+            slug=slug,
+            feedback_type="visual",
+            sentiment="negative",
+            raw_feedback=f"[{bid}] Rediseño post-pausa ({failure_stage}): {proposal['difficulties'][:140]}",
+            rule_codified=f"Nueva escena propuesta: {proposal['scene_description'][:140]}",
+            tags=["scene_redesign", "qa_auto"],
+        )
+        await _emit(
+            f"🧭 <b>[{bid}] Reflexión post-pausa ({failure_stage}):</b>\n"
+            f"• <b>Dificultades detectadas:</b> {proposal['difficulties']}\n"
+            f"• <b>Nueva escena propuesta (manteniendo estilo):</b> {proposal['scene_description']}\n"
+            f"🎬 <i>Rodando nuevo fotograma y animación...</i>"
+        )
+
+    def _resolve_style_anchor() -> Optional[Path]:
+        kf_dir = project_dir / "keyframes"
+        if not kf_dir.exists():
+            return None
+        b1 = kf_dir / "beat-01.png"
+        if bid != "beat-01" and b1.exists():
+            return b1
+        for p in sorted(kf_dir.glob("beat-*.png")):
+            if p.stem != bid:
+                return p
+        return None
 
     img_history: List[str] = []
     vid_history: List[str] = []
@@ -481,18 +632,27 @@ async def run_agentic_beat_qa(
                         slug, bid, prompt_override=current_flux_prompt or None, count=3
                     )
                     if cands:
-                        best_cand, img_result = await agent.select_best_keyframe(cands, beat, prompt_used=used_prompt)
+                        best_cand, img_result = await agent.select_best_keyframe(
+                            cands, beat, prompt_used=used_prompt,
+                            reference_style_image=_resolve_style_anchor(), style_block=style_block,
+                        )
                         video_pipeline.promote_keyframe_candidate(slug, bid, best_cand, used_prompt)
                         best_candidate_path = kf_path
                     else:
                         await video_pipeline.generate_single_keyframe(slug, bid)
                         if kf_path.exists():
-                            img_result = await agent.review_keyframe(kf_path, beat, prompt_used=current_flux_prompt)
+                            img_result = await agent.review_keyframe(
+                                kf_path, beat, prompt_used=current_flux_prompt,
+                                reference_style_image=_resolve_style_anchor(), style_block=style_block,
+                            )
                             best_candidate_path = kf_path
                 if not kf_path.exists():
                     return {"beat_id": bid, "status": "MISSING_KEYFRAME", "image_qa": {}, "video_qa": {}}
             elif img_attempt == 1 or not img_result:
-                img_result = await agent.review_keyframe(kf_path, beat, prompt_used=current_flux_prompt)
+                img_result = await agent.review_keyframe(
+                    kf_path, beat, prompt_used=current_flux_prompt,
+                    reference_style_image=_resolve_style_anchor(), style_block=style_block,
+                )
                 best_candidate_path = kf_path
 
             if on_image_reviewed:
@@ -578,11 +738,17 @@ async def run_agentic_beat_qa(
                         slug, bid, prompt_override=refined_flux, count=3
                     )
                     if cands:
-                        best_cand, img_result = await agent.select_best_keyframe(cands, beat, prompt_used=used_prompt)
+                        best_cand, img_result = await agent.select_best_keyframe(
+                            cands, beat, prompt_used=used_prompt,
+                            reference_style_image=_resolve_style_anchor(), style_block=style_block,
+                        )
                         video_pipeline.promote_keyframe_candidate(slug, bid, best_cand, used_prompt)
                     else:
                         await video_pipeline.generate_single_keyframe(slug, bid, prompt_override=refined_flux)
-                        img_result = await agent.review_keyframe(kf_path, beat, prompt_used=refined_flux)
+                        img_result = await agent.review_keyframe(
+                            kf_path, beat, prompt_used=refined_flux,
+                            reference_style_image=_resolve_style_anchor(), style_block=style_block,
+                        )
                     if on_image_reviewed:
                         await on_image_reviewed(kf_path, beat, max_image_retries + ref_attempt, img_result)
                     if img_result.get("verdict") == "APPROVE":
@@ -640,9 +806,32 @@ async def run_agentic_beat_qa(
                     reference_image_override=best_candidate_path if use_img2img else None,
                     denoise_override=0.55 if use_img2img else None,
                 )
-                img_result = await agent.review_keyframe(kf_path, beat, prompt_used=refined_flux)
+                img_result = await agent.review_keyframe(
+                    kf_path, beat, prompt_used=refined_flux,
+                    reference_style_image=_resolve_style_anchor(), style_block=style_block,
+                )
 
     if not keyframe_approved:
+        if auto_regenerate and video_pipeline is not None and allow_scene_redesign:
+            await _apply_new_scene_redesign("image", img_result)
+            return await run_agentic_beat_qa(
+                slug=slug,
+                beat=beat,
+                projects_dir=projects_dir,
+                video_pipeline=video_pipeline,
+                qa_agent=agent,
+                notify=notify,
+                on_image_reviewed=on_image_reviewed,
+                on_video_approved=on_video_approved,
+                max_image_retries=2,
+                max_video_retries=max_video_retries,
+                reflection_image_retries=1,
+                reflection_video_retries=reflection_video_retries,
+                auto_regenerate=True,
+                skip_approved=False,
+                style_block=style_block,
+                allow_scene_redesign=False,
+            )
         return {
             "beat_id": bid,
             "status": "ESCALATE_KEYFRAME",
@@ -836,6 +1025,27 @@ async def run_agentic_beat_qa(
             )
             beat["minimax_prompt"] = refined_motion
             _update_beat_field(project_dir, bid, "minimax_prompt", refined_motion)
+
+    if auto_regenerate and video_pipeline is not None and allow_scene_redesign:
+        await _apply_new_scene_redesign("video", vid_result)
+        return await run_agentic_beat_qa(
+            slug=slug,
+            beat=beat,
+            projects_dir=projects_dir,
+            video_pipeline=video_pipeline,
+            qa_agent=agent,
+            notify=notify,
+            on_image_reviewed=on_image_reviewed,
+            on_video_approved=on_video_approved,
+            max_image_retries=2,
+            max_video_retries=2,
+            reflection_image_retries=1,
+            reflection_video_retries=1,
+            auto_regenerate=True,
+            skip_approved=False,
+            style_block=style_block,
+            allow_scene_redesign=False,
+        )
 
     return {
         "beat_id": bid,

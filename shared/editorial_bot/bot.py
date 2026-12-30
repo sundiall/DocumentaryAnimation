@@ -60,6 +60,9 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
     handlers=[_file_handler, logging.StreamHandler(sys.stdout)]
 )
+# Prevent httpx/httpcore from logging full Telegram Bot API URLs (which contain the bot token)
+logging.getLogger("httpx").setLevel(logging.WARNING)
+logging.getLogger("httpcore").setLevel(logging.WARNING)
 logger = logging.getLogger("editorial_bot")
 
 class EditorialBotDaemon:
@@ -416,7 +419,15 @@ class EditorialBotDaemon:
                         performer="Sundiall Editorial",
                     )
             else:
-                await self.tg.send_message(chat_id, f"⚠️ Falha ao sintetizar áudio para <code>{slug}</code>.")
+                err_msg = getattr(self.video_pipeline, "last_voiceover_error", "") or "Erro desconhecido no edge-tts"
+                await self.tg.send_message(
+                    chat_id,
+                    f"⚠️ <b>Falha ao sintetizar áudio para <code>{slug}</code></b> (após múltiplas tentativas).\n"
+                    f"<code>{html.escape(err_msg[-300:])}</code>",
+                    reply_markup={
+                        "inline_keyboard": [[{"text": "🎙️ Tentar Áudio Novamente", "callback_data": self._cb("regen_audio", slug)}]]
+                    },
+                )
 
         async def _gen_visual_dirs():
             return await self.researcher.generate_visual_options(
@@ -614,7 +625,7 @@ class EditorialBotDaemon:
 
         # 1. Voiceover (skip if already synthesized in parallel at script approval)
         audio_dir = PROJECTS_DIR / slug / "audio"
-        has_all_audio = audio_dir.exists() and len(list(audio_dir.glob("beat-*.mp3"))) >= 5
+        has_all_audio = self.video_pipeline.has_valid_beat_audio(slug)
         if has_all_audio:
             await self.tg.send_message(chat_id, "🎙️ <b>[1/2] Narração em áudio já pronta!</b> Pulando para renderização...")
         else:
@@ -640,7 +651,16 @@ class EditorialBotDaemon:
                             performer="Sundiall Editorial",
                         )
             else:
-                await self.tg.send_message(chat_id, f"⚠️ Falha ao sintetizar o áudio de narração para <code>{slug}</code>.")
+                err_msg = getattr(self.video_pipeline, "last_voiceover_error", "") or "Erro desconhecido no edge-tts"
+                await self.tg.send_message(
+                    chat_id,
+                    f"❌ <b>Falha ao sintetizar o áudio de narração para <code>{slug}</code></b> (processo interrompido para não renderizar sem áudio).\n"
+                    f"<code>{html.escape(err_msg[-300:])}</code>",
+                    reply_markup={
+                        "inline_keyboard": [[{"text": "🎙️ Tentar Áudio Novamente", "callback_data": self._cb("regen_audio", slug)}]]
+                    },
+                )
+                return
 
         # 2. Keyframes
         await self.tg.send_message(
@@ -785,10 +805,20 @@ class EditorialBotDaemon:
             )
 
         try:
-            # Ensure audio is generated before final rendering
-            audio_dir = PROJECTS_DIR / slug / "audio"
-            if not audio_dir.exists() or not any(audio_dir.glob("beat-*.mp3")):
-                await self.video_pipeline.generate_voiceover(slug)
+            # Ensure valid non-empty audio is generated before QA / final rendering
+            if not self.video_pipeline.has_valid_beat_audio(slug):
+                ok_vo = await self.video_pipeline.generate_voiceover(slug)
+                if not ok_vo:
+                    err_msg = getattr(self.video_pipeline, "last_voiceover_error", "") or "Erro no edge-tts"
+                    await self.tg.send_message(
+                        chat_id,
+                        f"❌ <b>Falha na geração de áudio para <code>{slug}</code></b> — QA/renderização pausados.\n"
+                        f"<code>{html.escape(err_msg[-300:])}</code>",
+                        reply_markup={
+                            "inline_keyboard": [[{"text": "🎙️ Tentar Áudio Novamente", "callback_data": self._cb("regen_audio", slug)}]]
+                        },
+                    )
+                    return
 
             results = await run_agentic_project_qa(
                 slug=slug,
@@ -947,6 +977,44 @@ class EditorialBotDaemon:
         return sent_any
 
     # --- ETAPA 6: Renderização do Vídeo Final em Remotion ---
+    def _build_video_ready_markup(self, slug: str, include_new_pauta_label: str = "📰 Nova Pauta") -> Dict[str, Any]:
+        is_base = "/locales/" not in slug
+        kb_rows = [
+            [
+                {"text": "🚀 Publicar Este (YT + IG)", "callback_data": self._cb("approve_video", slug)},
+                {"text": "☁️ Agendar Este na Nuvem", "callback_data": self._cb("cloud_sched_one", slug)},
+            ],
+        ]
+        if is_base:
+            kb_rows.append([{"text": "🌐 Renderizar EN-US + ES-MX", "callback_data": self._cb("loc_render", slug, "both")}])
+        kb_rows.append([{"text": include_new_pauta_label, "callback_data": "cmd:fetch_news"}])
+        return {"inline_keyboard": kb_rows}
+
+    def _rendered_variants(self, base_slug: str) -> List[str]:
+        variants = []
+        for s in (base_slug, f"{base_slug}/locales/en_us", f"{base_slug}/locales/es_mx"):
+            rdir = PROJECTS_DIR / s / "renders"
+            if (rdir / "final_opt.mp4").exists() or (rdir / "final.mp4").exists():
+                variants.append(s)
+        return variants
+
+    async def _maybe_send_batch_publish_dialog(self, chat_id: int, slug: str) -> None:
+        base_slug = slug.split("/locales/")[0]
+        variants = self._rendered_variants(base_slug)
+        if len(variants) < 3:
+            return
+        await self.tg.send_message(
+            chat_id,
+            f"🎬 <b>Todos os 3 vídeos (PT-BR, EN-US, ES-MX) de <code>{html.escape(base_slug)}</code> estão prontos!</b>\n"
+            f"Escolha como deseja publicar todos:",
+            reply_markup={
+                "inline_keyboard": [
+                    [{"text": "🚀 Publicar TODOS Agora (YT + IG)", "callback_data": self._cb("pub_all_now", base_slug)}],
+                    [{"text": "☁️ Agendar TODOS na Nuvem (12:00 BRT)", "callback_data": self._cb("cloud_sched_all", base_slug)}],
+                ]
+            },
+        )
+
     async def handle_render_video(self, chat_id: int, slug: str):
         render_status_msg = await self.tg.send_message(
             chat_id,
@@ -964,6 +1032,25 @@ class EditorialBotDaemon:
 
         try:
             video_path = await self.video_pipeline.render_video(slug, on_progress=_report_render_progress)
+            if video_path and video_path.exists():
+                try:
+                    from .remotion_qa_agent import run_remotion_qa
+                    await self.tg.send_message(
+                        chat_id,
+                        f"🔍 <b>Agente Revisor Remotion QA</b> analizando píldoras, encuadre y sincronía con el diálogo en <code>{slug}</code>..."
+                    )
+                    async def _remotion_notify(msg: str):
+                        await self.tg.send_message(chat_id, msg)
+                    await run_remotion_qa(
+                        slug=slug,
+                        video_path=video_path,
+                        projects_dir=PROJECTS_DIR,
+                        render_fn=lambda s: self.video_pipeline.render_video(s, on_progress=_report_render_progress),
+                        notify=_remotion_notify,
+                        max_retries=1,
+                    )
+                except Exception as qa_err:
+                    logger.warning(f"Remotion QA skipped/error for {slug}: {qa_err}")
         except Exception as e:
             logger.error(f"Unhandled render_video error for {slug}: {e}", exc_info=True)
             self.video_pipeline.last_render_error = str(e)
@@ -971,24 +1058,15 @@ class EditorialBotDaemon:
         self.current_state = "IDLE"
 
         if video_path and video_path.exists():
-            is_base = "/locales/" not in slug
-            kb_rows = [
-                [
-                    {"text": "🚀 Publicar Agora (YT + IG)", "callback_data": self._cb("approve_video", slug)},
-                    {"text": "☁️ Agendar na Nuvem (12:00 BRT)", "callback_data": self._cb("cloud_sched", slug)},
-                ],
-            ]
-            if is_base:
-                kb_rows.append([{"text": "🌐 Renderizar EN-US + ES-MX", "callback_data": self._cb("loc_render", slug, "both")}])
-            kb_rows.append([{"text": "📰 Nova Pauta", "callback_data": "cmd:fetch_news"}])
-            markup = {"inline_keyboard": kb_rows}
-
+            markup = self._build_video_ready_markup(slug)
             await self._send_video_with_fallback(
                 chat_id,
                 video_path,
                 caption=f"🎉 <b>Vídeo Pronto:</b> <code>{slug}</code>",
                 reply_markup=markup
             )
+            if "/locales/" not in slug:
+                await self._maybe_send_batch_publish_dialog(chat_id, slug)
         else:
             err_detail = self.video_pipeline.last_render_error or "Erro desconhecido no render_documentary.py"
             await self.tg.send_message(
@@ -1067,6 +1145,7 @@ class EditorialBotDaemon:
             except Exception as e:
                 logger.error(f"Localization render error for {base_slug}/{loc}: {e}", exc_info=True)
                 await self.tg.send_message(chat_id, f"❌ Erro ao localizar <code>{loc}</code>: <pre>{html.escape(str(e))}</pre>")
+        await self._maybe_send_batch_publish_dialog(chat_id, base_slug)
 
     async def handle_publish_youtube(self, chat_id: int, slug: str, force: bool = False):
         locale = detect_locale_from_slug(slug)
@@ -1463,10 +1542,23 @@ class EditorialBotDaemon:
         elif data == "cmd:agenda":
             await self.tg.answer_callback_query(cq_id, "📅 Carregando agenda de releases...")
             await self.handle_release_agenda(chat_id)
-        elif data.startswith("cloud_sched:"):
+        elif data.startswith("cloud_sched_one:"):
             slug = self._resolve_slug(data.split(":", 1)[1])
-            await self.tg.answer_callback_query(cq_id, "☁️ Agendando na nuvem...")
-            asyncio.create_task(self.handle_schedule_to_cloud(chat_id, slug))
+            await self.tg.answer_callback_query(cq_id, f"☁️ Agendando {slug} na nuvem...")
+            asyncio.create_task(self.handle_schedule_to_cloud(chat_id, slug, include_locales=False))
+        elif data.startswith("cloud_sched_all:") or data.startswith("cloud_sched:"):
+            slug = self._resolve_slug(data.split(":", 1)[1])
+            await self.tg.answer_callback_query(cq_id, "☁️ Agendando todos na nuvem...")
+            asyncio.create_task(self.handle_schedule_to_cloud(chat_id, slug, include_locales=True))
+        elif data.startswith("pub_all_now:"):
+            base_slug = self._resolve_slug(data.split(":", 1)[1]).split("/locales/")[0]
+            await self.tg.answer_callback_query(cq_id, "🚀 Publicando todos agora (YT + IG)...")
+            variants = self._rendered_variants(base_slug) or [base_slug]
+            for v_slug in variants:
+                await asyncio.gather(
+                    self.handle_publish_youtube(chat_id, v_slug),
+                    self.handle_publish_instagram(chat_id, v_slug),
+                )
         elif data.startswith("resume_proj:"):
             slug = self._resolve_slug(data.split(":", 1)[1])
             await self.tg.answer_callback_query(cq_id, f"✅ Reativando {slug}...")
@@ -1744,10 +1836,20 @@ class EditorialBotDaemon:
             )
 
         try:
-            # Ensure audio is generated before final rendering
-            audio_dir = PROJECTS_DIR / slug / "audio"
-            if not audio_dir.exists() or not any(audio_dir.glob("beat-*.mp3")):
-                await self.video_pipeline.generate_voiceover(slug)
+            # Ensure valid non-empty audio is generated before QA / final rendering
+            if not self.video_pipeline.has_valid_beat_audio(slug):
+                ok_vo = await self.video_pipeline.generate_voiceover(slug)
+                if not ok_vo:
+                    err_msg = getattr(self.video_pipeline, "last_voiceover_error", "") or "Erro no edge-tts"
+                    await self.tg.send_message(
+                        chat_id,
+                        f"❌ <b>Falha na geração de áudio para <code>{slug}</code></b> — QA/renderização pausados.\n"
+                        f"<code>{html.escape(err_msg[-300:])}</code>",
+                        reply_markup={
+                            "inline_keyboard": [[{"text": "🎙️ Tentar Áudio Novamente", "callback_data": self._cb("regen_audio", slug)}]]
+                        },
+                    )
+                    return
 
             results = await run_agentic_project_qa(
                 slug=slug,
@@ -1843,23 +1945,14 @@ class EditorialBotDaemon:
             video_path = renders_dir / "final.mp4"
 
         if video_path.exists():
-            is_base = "/locales/" not in slug
-            kb_rows = [
-                [
-                    {"text": "🚀 Publicar Agora (YT + IG)", "callback_data": self._cb("approve_video", slug)},
-                    {"text": "☁️ Agendar na Nuvem (12:00 BRT)", "callback_data": self._cb("cloud_sched", slug)},
-                ],
-            ]
-            if is_base:
-                kb_rows.append([{"text": "🌐 Renderizar EN-US + ES-MX", "callback_data": self._cb("loc_render", slug, "both")}])
-            kb_rows.append([{"text": "📰 Ver Novas Pautas", "callback_data": "cmd:fetch_news"}])
-            markup = {"inline_keyboard": kb_rows}
+            markup = self._build_video_ready_markup(slug, include_new_pauta_label="📰 Ver Novas Pautas")
             await self.tg.send_video(
                 chat_id,
                 video_path,
                 caption=f"🎬 <b>Vídeo Atual ({slug})</b>",
                 reply_markup=markup
             )
+            await self._maybe_send_batch_publish_dialog(chat_id, slug)
         else:
             await self.tg.send_message(
                 chat_id,
@@ -2085,8 +2178,14 @@ class EditorialBotDaemon:
         except Exception as e:
             await self.tg.send_message(chat_id, f"❌ <b>Erro ao consultar fila na nuvem:</b> <pre>{html.escape(str(e))}</pre>")
 
-    async def handle_schedule_to_cloud(self, chat_id: int, slug: str, schedule_date_iso: Optional[str] = None):
-        """Uploads base + locales to YouTube (with publishAt) and GCS scheduled/ bucket (for Cloud Scheduler IG)."""
+    async def handle_schedule_to_cloud(
+        self,
+        chat_id: int,
+        slug: str,
+        schedule_date_iso: Optional[str] = None,
+        include_locales: bool = True,
+    ):
+        """Uploads target(s) to YouTube (with publishAt) and GCS scheduled/ bucket (for Cloud Scheduler IG)."""
         base_slug = slug.split("/locales/")[0]
         pdir = PROJECTS_DIR / base_slug
         bf = pdir / "beats.json"
@@ -2108,8 +2207,9 @@ class EditorialBotDaemon:
                     await self.handle_render_video(chat_id, f"{base_slug}/locales/{loc}")
 
         utc_iso = _brt_noon_to_utc_iso(sched_date)
-        targets = [base_slug] if "/locales/" not in slug else [slug]
-        if "/locales/" not in slug:
+        targets = [slug]
+        if include_locales and "/locales/" not in slug:
+            targets = [base_slug]
             for loc in ("en_us", "es_mx"):
                 if (pdir / "locales" / loc / "beats.json").exists():
                     targets.append(f"{base_slug}/locales/{loc}")

@@ -89,7 +89,8 @@ def extract_footer_and_sources(slug: str, beats_data: Dict[str, Any], script_tex
 def extract_concept_pills(beat: Dict[str, Any]) -> List[str]:
     """Extracts technical concept pills from beat metadata or derives clean generic ones from title/subtitle."""
     if "pills" in beat and isinstance(beat["pills"], list) and len(beat["pills"]) >= 1:
-        return beat["pills"][:3]
+        raw = beat["pills"][:3]
+        return [p["text"] if isinstance(p, dict) else str(p) for p in raw]
 
     title = beat.get("title", "").strip()
     subtitle = beat.get("subtitle", "").strip()
@@ -101,6 +102,69 @@ def extract_concept_pills(beat: Dict[str, Any]) -> List[str]:
         pills.append(f"🔬 {title}")
 
     return pills[:3]
+
+
+def _tokenize_for_cue(text: str) -> set:
+    words = re.findall(r"[a-zA-ZÀ-ÿ0-9]{3,}", (text or "").lower())
+    stop = {"para", "como", "mais", "menos", "com", "sem", "uma", "uns", "das", "dos", "que", "the", "and", "for", "with", "from", "this", "that", "por", "los", "las", "del", "una"}
+    return {w for w in words if w not in stop}
+
+
+def build_timed_pills(
+    beat: Dict[str, Any],
+    pills: List[str],
+    subtitles: List[Dict[str, Any]],
+    audio_frames: int,
+    beat_duration: int,
+) -> List[Dict[str, Any]]:
+    """
+    Assigns dialogue-synchronized cue_frame to each concept pill so pills appear
+    when their concept is spoken, rather than all popping in at the start of the beat.
+    Honors explicit beat['pill_cues'] if provided by the Remotion QA Agent.
+    """
+    if not pills:
+        return []
+
+    max_cue = max(12, min(beat_duration - 25, max(audio_frames - 12, 12)))
+    explicit_cues = beat.get("pill_cues")
+    if isinstance(explicit_cues, list) and len(explicit_cues) == len(pills):
+        timed = []
+        for idx, p in enumerate(pills):
+            raw_c = explicit_cues[idx]
+            cf = int(raw_c.get("cue_frame", 10 + idx * 16) if isinstance(raw_c, dict) else raw_c)
+            cf = max(8, min(max_cue, cf))
+            timed.append({"text": p, "cue_frame": cf})
+        return timed
+
+    n = len(pills)
+    raw_cues: List[int] = []
+    for idx, p in enumerate(pills):
+        p_tokens = _tokenize_for_cue(p)
+        best_start: Optional[int] = None
+        best_score = 0
+        if p_tokens and subtitles:
+            for seg in subtitles:
+                seg_tokens = _tokenize_for_cue(seg.get("text", ""))
+                score = len(p_tokens & seg_tokens)
+                if score > best_score:
+                    best_score = score
+                    best_start = int(seg.get("start", 0))
+        if best_start is None or best_score == 0:
+            # Spread evenly across the spoken narration window (starting after frame 12)
+            span = max(24, max_cue - 12)
+            best_start = 12 + int(round((idx / max(1, n)) * span))
+        raw_cues.append(max(8, min(max_cue, best_start)))
+
+    # Ensure distinct, non-simultaneous appearance (>= 18 frames apart when possible)
+    # while preserving order if cues collided
+    min_gap = min(18, max(6, (max_cue - 8) // max(1, n)))
+    resolved: List[int] = []
+    for idx, cf in enumerate(raw_cues):
+        if idx > 0 and cf < resolved[-1] + min_gap:
+            cf = min(max_cue, resolved[-1] + min_gap)
+        resolved.append(cf)
+
+    return [{"text": p, "cue_frame": cf} for p, cf in zip(pills, resolved)]
 
 
 MAX_SUBTITLE_CHARS = 68  # Guarantees max 2 lines at 42px bold inside 896px container
@@ -280,7 +344,9 @@ def compile_project_data(slug: str) -> Dict[str, Any]:
         title = b.get("title", f"BEAT {idx+1}")
         subtitle = b.get("subtitle", "")
         narration = b.get("narration", "")
-        pills = extract_concept_pills(b)
+        subtitles = build_subtitle_segments(narration, audio_frames, beat_duration)
+        raw_pills = extract_concept_pills(b)
+        pills = build_timed_pills(b, raw_pills, subtitles, audio_frames, beat_duration)
         cam = b.get("camera_type") or camera_types[idx % len(camera_types)]
         bg_color = b.get("bg_color", "#EDE7D8")
 
@@ -294,7 +360,7 @@ def compile_project_data(slug: str) -> Dict[str, Any]:
         video_file = f"clips/{bid}_ramped.mp4"
         last_frame_file = f"clips/{bid}_last.png"
 
-        compiled_beats.append({
+        beat_entry = {
             "id": bid,
             "start": current_start,
             "duration": beat_duration,
@@ -303,7 +369,7 @@ def compile_project_data(slug: str) -> Dict[str, Any]:
             "title": title,
             "subtitle": subtitle,
             "narration": narration,
-            "subtitles": build_subtitle_segments(narration, audio_frames, beat_duration),
+            "subtitles": subtitles,
             "pills": pills,
             "bg_color": bg_color,
             "cameraType": cam,
@@ -313,7 +379,11 @@ def compile_project_data(slug: str) -> Dict[str, Any]:
             "video_file": video_file,
             "last_frame_file": last_frame_file,
             "is_silent_outro": False
-        })
+        }
+        for opt_key in ("header_top", "framing_y_offset", "object_position"):
+            if opt_key in b and b[opt_key] is not None:
+                beat_entry[opt_key] = b[opt_key]
+        compiled_beats.append(beat_entry)
         current_start += beat_duration
 
     # Add Beat 06: 5.0-Second Silent Black Screen Outro

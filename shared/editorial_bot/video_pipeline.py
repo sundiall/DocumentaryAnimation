@@ -20,30 +20,60 @@ class VideoPipelineRunner:
         self.comfy_client = comfy_client or ComfyUIClient()
         self.last_render_error: str = ""
         self.last_minimax_error: str = ""
+        self.last_voiceover_error: str = ""
 
-    async def generate_voiceover(self, slug: str) -> bool:
+    def has_valid_beat_audio(self, slug: str) -> bool:
+        """Returns True iff every beat with narration has a non-empty (>0 bytes) MP3."""
+        project_dir = PROJECTS_DIR / slug
+        audio_dir = project_dir / "audio"
+        beats_file = project_dir / "beats.json"
+        if not audio_dir.exists() or not beats_file.exists():
+            return False
+        try:
+            beats = json.loads(beats_file.read_text(encoding="utf-8")).get("beats", [])
+        except Exception:
+            return False
+        expected = [b.get("id") for b in beats if (b.get("narration") or "").strip() and b.get("id")]
+        if not expected:
+            return False
+        for bid in expected:
+            mp3 = audio_dir / f"{bid}.mp3"
+            if not mp3.exists() or mp3.stat().st_size <= 0:
+                return False
+        return True
+
+    async def generate_voiceover(self, slug: str, max_retries: int = 2) -> bool:
         """
-        Runs shared/scripts/generate_voiceover.py for the given project.
+        Runs shared/scripts/generate_voiceover.py for the given project with automatic retries
+        and validates that every beat MP3 is non-empty (> 0 bytes).
         """
+        self.last_voiceover_error = ""
         script_path = SHARED_SCRIPTS_DIR / "generate_voiceover.py"
         project_dir = PROJECTS_DIR / slug
         if not script_path.exists() or not project_dir.exists():
-            logger.error("generate_voiceover script or project dir missing")
+            self.last_voiceover_error = "generate_voiceover script or project dir missing"
+            logger.error(self.last_voiceover_error)
             return False
 
-        proc = await asyncio.create_subprocess_exec(
-            "python", str(script_path), slug,
-            cwd=str(ROOT_DIR),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE
-        )
-        stdout, stderr = await proc.communicate()
-        if proc.returncode == 0:
-            logger.info(f"Voiceover generated for {slug}")
-            return True
-        else:
-            logger.error(f"Voiceover generation failed: {stderr.decode('utf-8', errors='ignore')}")
-            return False
+        for attempt in range(max_retries + 1):
+            proc = await asyncio.create_subprocess_exec(
+                "python", str(script_path), slug,
+                cwd=str(ROOT_DIR),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE
+            )
+            stdout, stderr = await proc.communicate()
+            err_txt = (stderr.decode("utf-8", errors="ignore").strip() or stdout.decode("utf-8", errors="ignore").strip())
+            if proc.returncode == 0 and self.has_valid_beat_audio(slug):
+                logger.info(f"Voiceover generated for {slug} (attempt {attempt + 1})")
+                return True
+            self.last_voiceover_error = err_txt[-500:] if err_txt else f"Exit code {proc.returncode}"
+            logger.warning(f"Voiceover attempt {attempt + 1}/{max_retries + 1} failed for {slug}: {self.last_voiceover_error}")
+            if attempt < max_retries:
+                await asyncio.sleep(2.0 * (attempt + 1))
+
+        logger.error(f"Voiceover generation failed for {slug} after {max_retries + 1} attempts: {self.last_voiceover_error}")
+        return False
 
     async def build_full_narration_mp3(self, slug: str) -> Optional[Path]:
         """Concatenates beat-XX.mp3 files in order into audio/full_narration.mp3 using ffmpeg."""

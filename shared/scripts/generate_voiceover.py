@@ -34,10 +34,12 @@ async def synthesize_beat(narration: str, voice: str, rate: str, pitch: str, out
                 await communicate.save(str(output_file))
                 if output_file.exists() and output_file.stat().st_size > 0:
                     return
+                output_file.unlink(missing_ok=True)
             except Exception as e:
                 last_err = e
+                output_file.unlink(missing_ok=True)
                 if attempt < 2:
-                    await asyncio.sleep(0.8 * (attempt + 1))
+                    await asyncio.sleep(1.0 * (attempt + 1))
     raise last_err or RuntimeError(f"Failed to synthesize audio for {output_file}")
 
 
@@ -91,10 +93,10 @@ async def main():
         try:
             await synthesize_all_beats(beats, candidate_voice, rate, pitch, audio_dir)
             break
-        except edge_tts.exceptions.NoAudioReceived as e:
-            print(f"  Warning: {candidate_voice} failed ({e}). Trying fallback voice...")
+        except Exception as e:
+            print(f"  Warning: {candidate_voice} failed ({e}). Trying fallback voice...", file=sys.stderr)
     else:
-        print(f"Error: All candidate voices failed for {voice}.")
+        print(f"Error: All candidate voices failed for {voice}.", file=sys.stderr)
         sys.exit(1)
 
     print("\nVoiceover generation complete!")
